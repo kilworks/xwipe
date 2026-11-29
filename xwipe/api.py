@@ -401,7 +401,7 @@ class XClient:
         except XError as ex:
             self._log("%s indisponible: %s" % (op_name, ex), "warn")
             return
-        cursor, page = None, 0
+        cursor, page, barren = None, 0, 0
         while True:
             if self._should_stop():
                 break
@@ -422,7 +422,12 @@ class XClient:
             added = len(seen) - before
             if progress:
                 progress(label, page, added, len(seen))
-            if added == 0 or not bottom or bottom == cursor:
+            # `seen` est partage entre les timelines : les premieres pages d'une
+            # timeline sont souvent deja couvertes par la precedente. Une page
+            # sans element neuf ne signifie donc pas la fin -- seul le curseur
+            # tranche. On tolere quelques pages steriles d'affilee.
+            barren = barren + 1 if added == 0 else 0
+            if not bottom or bottom == cursor or barren >= 3:
                 break
             cursor = bottom
             if page >= max_pages:
