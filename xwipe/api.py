@@ -497,6 +497,12 @@ class XClient:
             return None
         return ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
 
+    def source_of(self, retweet_id: str) -> str | None:
+        """Id du tweet source, relu par l'id : les timelines l'omettent parfois."""
+        tw = self._unwrap(self._tweet_result(retweet_id)) or {}
+        src = ((tw.get("legacy") or {}).get("retweeted_status_result") or {}).get("result")
+        return (self._unwrap(src) or {}).get("rest_id")
+
     def exists(self, tweet_id: str) -> bool | None:
         """True encore en ligne, False disparu, None indetermine.
 

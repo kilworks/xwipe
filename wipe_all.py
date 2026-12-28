@@ -66,7 +66,7 @@ def main():
         if go:
             res = engine.delete_selection(todo)
             out.update(deleted=res.deleted, failed=res.failed, unverified=res.unverified)
-            print(res.summary())
+            print(res.summary(), *res.errors, sep="\n")
         out["ok"] = not out.get("failed")
     except XError as ex:
         out["error"] = "%s: %s" % (type(ex).__name__, ex)

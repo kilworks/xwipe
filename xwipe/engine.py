@@ -166,7 +166,7 @@ class Engine:
         tweet source, un like par UnfavoriteTweet, le reste par DeleteTweet."""
         kind = rec.get("kind")
         if kind == "retweet":
-            src = rec.get("source_id")
+            src = rec.get("source_id") or self.client.source_of(rec["id"])
             if not src:
                 raise XError("retweet sans tweet source, impossible a defaire")
             self.client.undo_retweet(src)

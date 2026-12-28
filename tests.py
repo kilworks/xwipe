@@ -136,6 +136,9 @@ def test_partition_method():
             self.deleted.append(tid)
             return True
 
+        def source_of(self, tid):
+            return {"6": "901"}.get(tid)
+
         def undo_retweet(self, src):
             self.unrt.append(src)
             return True
@@ -180,6 +183,12 @@ def test_partition_method():
         [{"id": "1", "kind": "tweet", "source_id": None}], delay=0, verify=True)
     check("temoin: 200 menteur -> element retente puis marque en echec",
           res2.failed == 1 and res2.deleted == 0)
+    # la liste de X omet parfois le tweet source : on le redemande par l'id
+    fc4 = FakeClient()
+    res4 = Engine(fc4, "42", FakeStore()).delete_selection(
+        [{"id": "6", "kind": "retweet", "source_id": None}], delay=0, verify=False)
+    check("retweet sans source dans la liste -> source relue par l'id",
+          res4.deleted == 1 and res4.failed == 0)
     # temoin like : la verif passe par still_liked, pas exists (le tweet reste)
     fc3 = FakeClient()
     fc3.liked = {"5"}  # le like resiste au retrait
