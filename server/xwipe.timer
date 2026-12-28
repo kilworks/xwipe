@@ -1,0 +1,7 @@
+[Unit]
+Description=Passage horaire, wipe_all.py n'agit que 94 h apres la derniere reussite
+[Timer]
+OnCalendar=*-*-* *:23:00
+Persistent=true
+[Install]
+WantedBy=timers.target

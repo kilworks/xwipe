@@ -85,3 +85,12 @@ The result is `dist/XWipe.exe`.
 XWipe is proprietary, commercial software. It is not open source and not free to
 use. A valid paid license is required. See [LICENSE](LICENSE) for the terms, and
 contact the copyright holder for licensing.
+
+## Run it on a server
+
+`wipe_all.py <rest_id>` counts and archives the account's tweets, replies and
+retweets (never likes). Add `--go` to delete and verify them, and `--every 94`
+to skip a run until 94 hours after the last success. `server/` holds the systemd
+units: an hourly timer, so a reboot never delays a run by more than an hour.
+Outside Windows the cookies are stored unencrypted in a file only its owner can
+read.

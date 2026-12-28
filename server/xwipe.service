@@ -1,0 +1,13 @@
+[Unit]
+Description=XWipe : efface tweets, reponses et retweets toutes les 94 h
+After=network-online.target
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/xwipe
+# Sans --go : compte et archive seulement. Le --go s'ajoute apres l'accord de kil.
+ExecStart=/usr/bin/python3 wipe_all.py <rest_id> --every 94
+Nice=19
+CPUQuota=20%
+MemoryMax=300M
+TimeoutStartSec=3600
