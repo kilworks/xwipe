@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -261,6 +262,9 @@ def test_incomplete_read_is_not_success():
     print("lecture coupee")
     out = _run_wipe_all(_fake_x(lambda url: (503, {}, "")))
     check("timelines en 503 -> pas un succes", out["ok"] is False)
+    part = '{"data":{"user":{"result":null}},"errors":[{"message":"Timeout"}]}'
+    check("200 avec erreurs et sans timeline -> pas un succes",
+          _run_wipe_all(_fake_x(lambda url: (200, {}, part)))["ok"] is False)
     # temoin : un compte reellement vide reste un succes
     check("temoin: compte vide -> succes",
           _run_wipe_all(_fake_x(lambda url: (200, {}, '{"data":{}}')))["ok"] is True)
@@ -280,10 +284,16 @@ def test_dead_network_is_not_success():
           _run_wipe_all(html)["ok"] is False)
 
 
+class CutBody(io.BytesIO):
+    def read(self, *a):
+        raise http.client.IncompleteRead(b"")
+
+
 def test_network_errors_are_xerror():
     print("reseau coupe en cours de reponse")
     old = urllib.request.urlopen
-    for exc in (TimeoutError("read timed out"),
+    for exc in (urllib.error.HTTPError("https://x.invalid/", 503, "x", {}, CutBody()),
+                TimeoutError("read timed out"),
                 http.client.RemoteDisconnected("closed"),
                 http.client.IncompleteRead(b"")):
         def boom(*a, **k):

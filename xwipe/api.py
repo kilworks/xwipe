@@ -111,10 +111,11 @@ class XClient:
                                      headers=headers or self._headers(json_body=data is not None),
                                      method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.status, dict(r.headers), r.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as ex:
-            return ex.code, dict(ex.headers), ex.read().decode("utf-8", "replace")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    return r.status, dict(r.headers), r.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as ex:
+                return ex.code, dict(ex.headers), ex.read().decode("utf-8", "replace")
         except (OSError, http.client.HTTPException) as ex:
             # Un delai ou une coupure pendant la reponse n'est pas un URLError.
             raise XError("reseau indisponible: %s" % (getattr(ex, "reason", None)
@@ -424,8 +425,14 @@ class XClient:
                 self._log("%s page %d: %s" % (op_name, page, ex), "warn")
                 self.incomplete.add(label)
                 break
+            instructions = self._find_instructions(data)
+            if instructions is None and data.get("errors"):
+                # `data` present mais sans timeline : page en erreur, pas une fin.
+                self._log("%s page %d: page en erreur" % (op_name, page), "warn")
+                self.incomplete.add(label)
+                break
             before = len(seen)
-            bottom = self._walk(self._find_instructions(data), owner_id, seen, label,
+            bottom = self._walk(instructions, owner_id, seen, label,
                                 like_mode=like_mode)
             added = len(seen) - before
             if progress:

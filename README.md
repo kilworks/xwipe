@@ -123,7 +123,7 @@ The result is `dist/XWipe.exe`.
 
 ## Tests
 
-- `python tests.py` runs the offline suite (29 checks, each with a negative
+- `python tests.py` runs the offline suite (43 checks, each with a negative
   control). No network.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,
