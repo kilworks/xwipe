@@ -63,11 +63,14 @@ def main():
         engine = Engine(XClient(*account.credentials_of(acc), log=log), rest_id, store, log=log)
         todo = select(engine.scan())
         out["found"] = len(todo)
+        missed = sorted(engine.client.incomplete - {"like"})
+        if missed:
+            out["incomplete"] = missed
         if go:
             res = engine.delete_selection(todo)
             out.update(deleted=res.deleted, failed=res.failed, unverified=res.unverified)
             print(res.summary(), *res.errors, sep="\n")
-        out["ok"] = not out.get("failed")
+        out["ok"] = not out.get("failed") and not missed
     except XError as ex:
         out["error"] = "%s: %s" % (type(ex).__name__, ex)
     with open(path, "w", encoding="utf-8") as f:

@@ -20,6 +20,7 @@ Stdlib uniquement.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -77,6 +78,7 @@ class XClient:
         self._bundle_hash = FALLBACK_BUNDLE_HASH
         self._ops: dict[str, tuple[str, dict]] = {}
         self._stop = None  # callable -> bool, pour annuler une boucle longue
+        self.incomplete: set[str] = set()  # timelines non lues jusqu'au bout
 
     # ------------------------------------------------------------------ HTTP
 
@@ -113,8 +115,10 @@ class XClient:
                 return r.status, dict(r.headers), r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as ex:
             return ex.code, dict(ex.headers), ex.read().decode("utf-8", "replace")
-        except urllib.error.URLError as ex:
-            raise XError("reseau indisponible: %s" % ex.reason) from ex
+        except (OSError, http.client.HTTPException) as ex:
+            # Un delai ou une coupure pendant la reponse n'est pas un URLError.
+            raise XError("reseau indisponible: %s" % (getattr(ex, "reason", None)
+                                                      or repr(ex))) from ex
 
     def _sleep_for_rate_limit(self, headers: dict, attempt: int) -> None:
         """Respecte x-rate-limit-reset quand X le donne, sinon backoff borne."""
@@ -214,7 +218,10 @@ class XClient:
                 raise XError("operation %s introuvable cote X (404)" % name)
             if st != 200:
                 raise XError("%s: HTTP %d" % (name, st))
-            data = json.loads(txt)
+            try:
+                data = json.loads(txt)
+            except ValueError:
+                raise XError("%s: reponse illisible" % name) from None
             # X renvoie parfois des erreurs partielles AVEC des donnees valides
             # (un tweet supprime dans une page, par exemple) : on ne jette que
             # si rien n'est exploitable.
@@ -415,6 +422,7 @@ class XClient:
                 raise
             except XError as ex:
                 self._log("%s page %d: %s" % (op_name, page, ex), "warn")
+                self.incomplete.add(label)
                 break
             before = len(seen)
             bottom = self._walk(self._find_instructions(data), owner_id, seen, label,
@@ -445,6 +453,11 @@ class XClient:
         UnfavoriteTweet. X plafonne l'historique profil (~3200 posts) : au-dela
         de ce plafond cote serveur, aucun client ne peut remonter plus loin.
         """
+        self.incomplete = set()
+        # Sans bundle rien n'est lisible : echec franc, pas un compte "vide".
+        js = self.bundle()
+        if not any('operationName:"%s"' % op in js for op, _ in TIMELINES):
+            self.incomplete.add("tweets")
         seen: dict[str, dict] = {}
         owned = {"userId": owner_id, "count": 100, "includePromotedContent": False,
                  "withCommunity": True, "withVoice": True, "withV2Timeline": True}
@@ -498,9 +511,18 @@ class XClient:
         return ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
 
     def source_of(self, retweet_id: str) -> str | None:
-        """Id du tweet source, relu par l'id : les timelines l'omettent parfois."""
+        """Id du tweet source, relu par l'id : les timelines l'omettent parfois.
+
+        "" : tweet lu et ce n'est pas un retweet ("RT @" tape a la main).
+        None : indetermine.
+        """
         tw = self._unwrap(self._tweet_result(retweet_id)) or {}
-        src = ((tw.get("legacy") or {}).get("retweeted_status_result") or {}).get("result")
+        legacy = tw.get("legacy")
+        if not legacy:
+            return None
+        if "retweeted_status_result" not in legacy:
+            return ""
+        src = (legacy["retweeted_status_result"] or {}).get("result")
         return (self._unwrap(src) or {}).get("rest_id")
 
     def exists(self, tweet_id: str) -> bool | None:
