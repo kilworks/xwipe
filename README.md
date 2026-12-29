@@ -88,8 +88,9 @@ The last line of output is the count, also saved in `last.json`:
 
     {'at': 1798501714, 'go': True, 'ok': True, 'found': 1, 'deleted': 1, 'failed': 0, 'unverified': 0}
 
-The exit code is 1 when something failed. Run it again: a failed run is not held
-back by `--every`.
+The exit code is 1 when something failed, including a timeline of your own posts
+that could not be read to the end (listed under `incomplete`). Run it again: a
+failed run is not held back by `--every`.
 
 To repeat it on a schedule, put your `rest_id`, user and folder in
 `server/xwipe.service`, add `--go` to its `ExecStart` line, copy both files of
@@ -122,7 +123,7 @@ The result is `dist/XWipe.exe`.
 
 ## Tests
 
-- `python tests.py` runs the offline suite (29 checks, each with a negative
+- `python tests.py` runs the offline suite (43 checks, each with a negative
   control). No network.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,

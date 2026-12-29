@@ -611,7 +611,7 @@ class App(tk.Tk):
         def job(_w):
             engine, _ = self._make_engine()
             res = engine.delete_selection(sel)
-            self.q.put(("result", (res, {r["id"] for r in sel})))
+            self.q.put(("result", (res,)))
 
         self.worker = Worker(job, self.q)
         self.worker.start()
@@ -665,10 +665,8 @@ class App(tk.Tk):
                 self.progress.configure(maximum=tot, value=cur)
             self.status.configure(text="Verification %d / %d" % (cur, tot))
 
-    def _on_result(self, res, deleted_ids):
-        failed = {e.split(" :")[0] for e in res.errors}
-        gone = {i for i in deleted_ids if i not in failed}
-        self.records = [r for r in self.records if r["id"] not in gone]
+    def _on_result(self, res):
+        self.records = [r for r in self.records if r["id"] not in res.removed]
         self.checked.clear()
         self._repopulate()
         msg = res.summary()

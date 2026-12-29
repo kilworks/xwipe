@@ -108,6 +108,7 @@ class Result:
         self.skipped = 0
         self.unverified = 0
         self.errors: list[str] = []
+        self.removed: set[str] = set()  # ids retires ; le reste n'a pas ete traite
 
     def summary(self) -> str:
         bits = ["%d supprime(s)" % self.deleted]
@@ -152,6 +153,9 @@ class Engine:
 
         records = self.client.scan(self.rest_id, progress=on_page)
         path = self.store.write_archive(records)
+        if self.client.incomplete:
+            self.log("Lecture incomplete (%s) : relance pour voir le reste"
+                     % ", ".join(sorted(self.client.incomplete)), "warn")
         counts = {"tweet": 0, "reply": 0, "retweet": 0, "like": 0}
         for r in records:
             counts[r["kind"]] = counts.get(r["kind"], 0) + 1
@@ -167,9 +171,12 @@ class Engine:
         kind = rec.get("kind")
         if kind == "retweet":
             src = rec.get("source_id") or self.client.source_of(rec["id"])
-            if not src:
+            if src == "":
+                self.client.delete_tweet(rec["id"])
+            elif src:
+                self.client.undo_retweet(src)
+            else:
                 raise XError("retweet sans tweet source, impossible a defaire")
-            self.client.undo_retweet(src)
         elif kind == "like":
             self.client.undo_like(rec["id"])
         else:
@@ -207,8 +214,10 @@ class Engine:
                 self.log("Arrete a ta demande", "warn")
                 break
             key = rec["id"]
-            if done.get(key) == "ok":
+            # La note "ok" ne suffit pas : un 200 a pu mentir avant un arret.
+            if done.get(key) == "ok" and self._still_there(rec) is False:
                 res.skipped += 1
+                res.removed.add(key)
                 self.progress("delete", i, total, "deja fait")
                 continue
             try:
@@ -216,6 +225,7 @@ class Engine:
                 done[key] = "ok"
                 touched.append(rec)
                 res.deleted += 1
+                res.removed.add(key)
             except AuthError:
                 raise
             except XError as ex:
@@ -260,7 +270,8 @@ class Engine:
         still: list[dict] = []
         for rec in survivors:
             if self.should_stop():
-                break
+                still.append(rec)  # vu en ligne : jamais "supprime"
+                continue
             try:
                 self._remove(rec)
                 time.sleep(delay)
@@ -271,6 +282,7 @@ class Engine:
         for rec in still:
             done[rec["id"]] = "err"
             res.deleted = max(0, res.deleted - 1)
+            res.removed.discard(rec["id"])
             res.failed += 1
             res.errors.append("%s : toujours en ligne apres deux tentatives" % rec["id"])
         self.store.save_state(state)
