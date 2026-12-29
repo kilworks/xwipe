@@ -60,7 +60,7 @@ pasting the two values `auth_token` and `ct0` one under the other.
 
 ## Wipe everything from a server
 
-`wipe_all.py` removes every tweet, reply and retweet of one account without the
+`wipe_all.py` removes every tweet and reply of one account (retweets and likes stay) without the
 window. It never touches likes. It needs Python 3 and nothing else.
 
 Copy `wipe_all.py` and the `xwipe/` folder to the server, then import the account

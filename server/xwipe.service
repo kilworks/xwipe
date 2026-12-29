@@ -1,5 +1,5 @@
 [Unit]
-Description=XWipe : efface tweets, reponses et retweets toutes les 94 h
+Description=XWipe : efface tweets et reponses toutes les 94 h
 After=network-online.target
 [Service]
 Type=oneshot

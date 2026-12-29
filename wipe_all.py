@@ -1,4 +1,4 @@
-"""Efface tous les tweets, reponses et retweets d'un compte (jamais les likes).
+"""Efface tous les tweets et reponses d'un compte (jamais les retweets ni les likes).
 
     python wipe_all.py <rest_id>                   # compte et archive, ne supprime rien
     python wipe_all.py <rest_id> --go              # supprime et verifie
@@ -15,7 +15,7 @@ from xwipe import account
 from xwipe.api import XClient, XError
 from xwipe.engine import Engine, Store
 
-KINDS = {"tweet", "reply", "retweet"}
+KINDS = {"tweet", "reply"}
 
 
 def select(records):
@@ -29,7 +29,7 @@ def due(last, hours, now):
 
 def selftest():
     recs = [{"kind": k} for k in ("tweet", "reply", "retweet", "like", None)]
-    assert [r["kind"] for r in select(recs)] == ["tweet", "reply", "retweet"]
+    assert [r["kind"] for r in select(recs)] == ["tweet", "reply"]
     assert due({}, 94, 0) and due({"ok": False, "at": 100}, 94, 101)
     assert not due({"ok": True, "at": 0}, 94, 94 * 3600 - 1)
     assert due({"ok": True, "at": 0}, 94, 94 * 3600)
