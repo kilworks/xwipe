@@ -132,7 +132,7 @@ class XClient:
                     wait = delta + 2
             except ValueError:
                 pass
-        wait = max(5.0, min(wait, 300.0))
+        wait = max(5.0, wait)  # jamais avant le reset donne par X
         self._log("limite de debit atteinte, pause %d s" % int(wait), "warn")
         deadline = time.time() + wait
         while time.time() < deadline:

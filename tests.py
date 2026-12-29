@@ -512,6 +512,24 @@ def test_dm_count():
           not re.search(r"SECRET|\b(101|102|103|104|105|777|900)\b", text))
 
 
+def test_rate_limit_wait():
+    print("rate limit: X's own reset time")
+    import xwipe.api as api
+    clock = [1000.0]
+    old = api.time.time, api.time.sleep
+    api.time.time = lambda: clock[0]
+    api.time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+    try:
+        c = XClient("a", "b")
+        c._sleep_for_rate_limit({"x-rate-limit-reset": "1800"}, 1)
+        check("reset in 800 s -> no retry before it", clock[0] >= 1800)
+        clock[0] = 1000.0
+        c._sleep_for_rate_limit({}, 1)
+        check("control: no reset given -> 60 s", 1060 <= clock[0] < 1062)
+    finally:
+        api.time.time, api.time.sleep = old
+
+
 def test_dm_wipe():
     print("private messages: deletion")
     x = FakeX()
@@ -601,7 +619,7 @@ def main():
                test_incomplete_read_is_not_success,
                test_dead_network_is_not_success, test_network_errors_are_xerror,
                test_stale_done_state, test_stop_keeps_unprocessed_rows,
-               test_manual_rt_is_a_tweet, test_dm_count, test_dm_wipe,
+               test_manual_rt_is_a_tweet, test_rate_limit_wait, test_dm_count, test_dm_wipe,
                test_dm_outage, test_dm_refused, test_dm_still_there,
                test_dm_no_archive_no_deletion, test_dm_wrong_session, test_dm_every):
         fn()
