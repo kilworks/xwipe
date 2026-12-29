@@ -58,11 +58,59 @@ pasting the two values `auth_token` and `ct0` one under the other.
 4. Erase local backups when you are done, to remove the on-disk copy of what was
    read.
 
+## Wipe everything from a server
+
+`wipe_all.py` removes every tweet, reply and retweet of one account without the
+window. It never touches likes. It needs Python 3 and nothing else.
+
+Copy `wipe_all.py` and the `xwipe/` folder to the server, then import the account
+once. Paste the cookies at the prompt, on one line, so they stay out of the shell
+history:
+
+    python3 -c "
+    from getpass import getpass
+    from xwipe import account
+    from xwipe.api import XClient
+    a, c = account.parse_credentials(getpass('cookies: '))
+    w = XClient(a, c).viewer()
+    account.upsert_account(w['rest_id'], w['screen_name'], w['name'], a, c)
+    print(w['rest_id'])"
+
+The number it prints is the `rest_id` used below.
+
+| Command | Effect |
+|---|---|
+| `python3 wipe_all.py <rest_id>` | Counts and archives. Deletes nothing. |
+| `python3 wipe_all.py <rest_id> --go` | Deletes now, then checks each item on X. |
+| `python3 wipe_all.py <rest_id> --every 94 --go` | Same, but exits at once if the last success is under 94 hours old. |
+
+The last line of output is the count, also saved in `last.json`:
+
+    {'at': 1798501714, 'go': True, 'ok': True, 'found': 1, 'deleted': 1, 'failed': 0, 'unverified': 0}
+
+The exit code is 1 when something failed. Run it again: a failed run is not held
+back by `--every`.
+
+To repeat it on a schedule, put your `rest_id`, user and folder in
+`server/xwipe.service`, add `--go` to its `ExecStart` line, copy both files of
+`server/` to `/etc/systemd/system/`, then:
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now xwipe.timer
+
+The timer fires every hour and `--every` decides whether to act, so a reboot
+delays a run by an hour at most. A manual `--go` restarts the 94 hours.
+
+Outside Windows there is no DPAPI: the cookies sit unencrypted in
+`~/.xwipe/accounts.json`, readable by their owner only. Set `XWIPE_HOME` to use
+another folder.
+
 ## Limits
 
 - X caps the profile history it serves at roughly 3200 posts per timeline. Past
   that server-side ceiling, no client can reach further back.
-- Windows desktop only. The interface is French.
+- The window runs on Windows only and its interface is French. `wipe_all.py` also
+  runs on Linux.
 - Not affiliated with X. You act on an account whose session you hold, and
   deletion on X is permanent.
 
@@ -74,7 +122,7 @@ The result is `dist/XWipe.exe`.
 
 ## Tests
 
-- `python tests.py` runs the offline suite (28 checks, each with a negative
+- `python tests.py` runs the offline suite (29 checks, each with a negative
   control). No network.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,
@@ -85,12 +133,3 @@ The result is `dist/XWipe.exe`.
 XWipe is proprietary, commercial software. It is not open source and not free to
 use. A valid paid license is required. See [LICENSE](LICENSE) for the terms, and
 contact the copyright holder for licensing.
-
-## Run it on a server
-
-`wipe_all.py <rest_id>` counts and archives the account's tweets, replies and
-retweets (never likes). Add `--go` to delete and verify them, and `--every 94`
-to skip a run until 94 hours after the last success. `server/` holds the systemd
-units: an hourly timer, so a reboot never delays a run by more than an hour.
-Outside Windows the cookies are stored unencrypted in a file only its owner can
-read.
