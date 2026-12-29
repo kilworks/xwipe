@@ -1,0 +1,7 @@
+[Unit]
+Description=Hourly pass, wipe_dms.py only acts 94 h after the last success
+[Timer]
+OnCalendar=*-*-* *:53:00
+Persistent=true
+[Install]
+WantedBy=timers.target

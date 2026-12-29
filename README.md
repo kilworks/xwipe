@@ -93,8 +93,8 @@ that could not be read to the end (listed under `incomplete`). Run it again: a
 failed run is not held back by `--every`.
 
 To repeat it on a schedule, put your `rest_id`, user and folder in
-`server/xwipe.service`, add `--go` to its `ExecStart` line, copy both files of
-`server/` to `/etc/systemd/system/`, then:
+`server/xwipe.service`, add `--go` to its `ExecStart` line, copy it and
+`server/xwipe.timer` to `/etc/systemd/system/`, then:
 
     sudo systemctl daemon-reload
     sudo systemctl enable --now xwipe.timer
@@ -106,12 +106,54 @@ Outside Windows there is no DPAPI: the cookies sit unencrypted in
 `~/.xwipe/accounts.json`, readable by their owner only. Set `XWIPE_HOME` to use
 another folder.
 
+## Delete private messages from a server
+
+`wipe_dms.py` does the same for private conversations. Copy it next to
+`wipe_all.py`; it uses the same imported account.
+
+| Command | Effect |
+|---|---|
+| `python3 wipe_dms.py <rest_id>` | Counts. Deletes nothing, archives nothing. |
+| `python3 wipe_dms.py <rest_id> --go` | Archives, deletes, then reads both lists again. |
+| `python3 wipe_dms.py <rest_id> --every 94 --go` | Same, but exits at once if the last success is under 94 hours old. |
+
+**The other person keeps their copy.** X deletes a conversation "for the
+authenticated user only; other participants keep it"
+([X API documentation](https://docs.x.com/x-api/chat/delete-a-chat-conversation)).
+
+X has two message systems, and the script reads both. The old one (`/1.1/dm`)
+can delete, but does not show end-to-end encrypted messages. The new one (XChat)
+lists everything, including conversations you already deleted, but its deletion has
+to be signed with a key protected by your chat passcode, which this script does not
+have. So these are counted under `not_covered` and left alone:
+
+- `encrypted`: conversations holding only encrypted messages;
+- `empty`: conversations still listed without any message;
+- `groups`: deleting a group conversation makes you leave the group.
+
+Delete those in the X app. They do not make the run fail, so read `not_covered`
+before calling the account empty. The result is saved in `last_dms.json`:
+
+    {'at': 1798526834, 'go': False, 'ok': True, 'conversations': 6, 'can_delete': 4, 'messages': 31, 'encrypted_messages': 9, 'not_covered': {'encrypted': 1, 'empty': 0, 'groups': 1}}
+
+`messages` leaves groups out. With `--go`, `deleted` and `failed` follow, and `refused` counts the HTTP
+errors X gave. A conversation is `deleted` only once it is gone from both systems.
+The exit code is 1 when one is still there, or when a list, a history or an answer
+could not be read to the end; in that last case nothing is deleted.
+
+The archive is `~/.xwipe/accounts/<rest_id>/archive-dm-<date>.json`, readable by
+its owner only. Encrypted messages are saved as X sends them, still encrypted.
+X limits how fast histories can be read, so a run can pause for several minutes.
+
+To schedule it, use `server/xwipe-dms.service` and `server/xwipe-dms.timer` the
+same way as above. It does not touch `xwipe.timer`.
+
 ## Limits
 
 - X caps the profile history it serves at roughly 3200 posts per timeline. Past
   that server-side ceiling, no client can reach further back.
-- The window runs on Windows only and its interface is French. `wipe_all.py` also
-  runs on Linux.
+- The window runs on Windows only and its interface is French. `wipe_all.py`
+  and `wipe_dms.py` also run on Linux.
 - Not affiliated with X. You act on an account whose session you hold, and
   deletion on X is permanent.
 
@@ -123,8 +165,8 @@ The result is `dist/XWipe.exe`.
 
 ## Tests
 
-- `python tests.py` runs the offline suite (43 checks, each with a negative
-  control). No network.
+- `python tests.py` runs the offline suite (65 checks, 66 on
+  Linux). No network.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,
   so it cannot remove anything.

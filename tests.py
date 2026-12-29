@@ -8,8 +8,11 @@ casse est bien rejete, sinon un test peut etre vert sans rien prouver.
 import contextlib
 import http.client
 import io
+import base64
 import json
 import os
+import re
+import struct
 import sys
 import tempfile
 import urllib.error
@@ -22,6 +25,7 @@ from xwipe.engine import Engine, Result  # noqa: E402
 from xwipe.api import TIMELINES, XClient, XError  # noqa: E402
 from xwipe.app import App  # noqa: E402  (importer ne cree aucune fenetre)
 import wipe_all  # noqa: E402
+import wipe_dms  # noqa: E402
 
 PASS, FAIL = 0, 0
 
@@ -394,13 +398,212 @@ def test_manual_rt_is_a_tweet():
           res.deleted == 1 and len(posts) == 1)
 
 
+ME = "42"
+
+
+def _event(seq, kind, sender=ME, encrypted=False):
+    """An XChat event as X sends it: Thrift TBinaryProtocol in base64."""
+    s = lambda fid, v: struct.pack(">bhi", 11, fid, len(v)) + v.encode()
+    body = (s(101, "1") if encrypted else b"") + s(100, "SECRET-TEXT") + b"\0"
+    detail = struct.pack(">bh", 12, {"message": 1, "delete": 8}[kind]) + body + b"\0"
+    return base64.b64encode(s(1, str(seq)) + s(3, sender) + s(6, str(1000 + seq))
+                            + struct.pack(">bh", 12, 7) + detail + b"\0").decode()
+
+
+class FakeX:
+    """X as measured on 2026-12-29: two views, deleted conversations still listed by XChat."""
+
+    def __init__(self):
+        plain, secret = _event(1, "message"), _event(2, "message", "777", True)
+        self.old = {"42-101": 1, "42-102": 1, "42-103": 1, "900": 1}
+        self.chats = {"42:101": [plain], "42:102": [plain, secret], "42:103": [plain],
+                      "42:104": [secret],                        # encrypted only
+                      "42:105": [plain, _event(9, "delete")],    # deleted long ago
+                      "g900": [plain]}                           # deleting it would leave it
+        self.posts, self.broken, self.refuse, self.sticky = [], {}, False, False
+
+    def raw(self, client, url, *, data=None, method="GET", headers=None):
+        for part, answer in self.broken.items():
+            if part in url:
+                return answer
+        ok = lambda d: (200, {}, json.dumps(d))
+        m = re.search(r"conversation/([^/]+)/delete.json", url)
+        if m:
+            self.posts.append(m.group(1))
+            if self.refuse:
+                return 400, {}, "42-101 SECRET-TEXT"
+            if not self.sticky:
+                self.old.pop(m.group(1), None)
+                self.chats[m.group(1).replace("-", ":")].append(_event(50, "delete"))
+            return 200, {}, ""
+        meta = lambda k: {k: {"type": "GROUP_DM" if k == "900" else "ONE_TO_ONE"}}
+        keys = list(self.old)
+        if "inbox_initial_state" in url:
+            return ok({"inbox_initial_state": {
+                "conversations": meta(keys[0]) if keys else {}, "inbox_timelines": {
+                    "trusted": {"status": "HAS_MORE", "min_entry_id": "5"},
+                    "untrusted": {"status": "AT_END"}}}})
+        if "inbox_timeline/trusted" in url:
+            rest = {k: v for key in keys[1:] for k, v in meta(key).items()}
+            return ok({"inbox_timeline": {"status": "AT_END", "conversations": rest}})
+        if "/dm/conversation/" in url:
+            return ok({"conversation_timeline": {"status": "AT_END", "entries": [{"message": {}}]}})
+        item = lambda k: {"has_more": False, "latest_message_events": self.chats[k],
+                          "conversation_detail": {"conversation_id": k}}
+        keys = list(self.chats)
+        if "GetInitialXChatPageQuery" in url:
+            return ok({"data": {"get_initial_chat_page": {"items": [item(k) for k in keys[:3]],
+                "inboxCursor": {"__typename": "XChatGetInboxPageContinueCursor",
+                                "cursor_id": "7"}}}})
+        if "GetInboxPageRequestQuery" in url:
+            return ok({"data": {"get_inbox_page": {"items": [item(k) for k in keys[3:]],
+                "inboxCursor": {"__typename": "XChatGetInboxPageEndCursor"}}}})
+        if "GetMessageRequestsPageQuery" in url:
+            return ok({"data": {"get_message_requests_page": {"message_request_items": [],
+                "cursor": {"__typename": "XChatGetMessageRequestsPageEndCursor"}}}})
+        raise AssertionError("unexpected request")
+
+
+def _run_dms(x, *args, viewer=ME, last=None):
+    """(last_dms.json, exit code, printed text, archives) of one run."""
+    old = XClient._raw, XClient.viewer, wipe_dms.time.sleep, sys.argv
+    printed = io.StringIO()
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["XWIPE_HOME"] = d
+        acct.upsert_account(ME, "owner", "Owner", AUTH, CT0)
+        folder = os.path.join(d, "accounts", ME)
+        if last:
+            os.makedirs(folder)
+            with open(os.path.join(folder, "last_dms.json"), "w") as f:
+                json.dump(last, f)
+        XClient._raw = lambda client, url, **k: x.raw(client, url, **k)
+        XClient.viewer = lambda self: {"rest_id": viewer}
+        wipe_dms.time.sleep, sys.argv = lambda s: None, ["wipe_dms.py", ME, *args]
+        code = 0
+        try:
+            with contextlib.redirect_stdout(printed):
+                wipe_dms.main()
+        except SystemExit as ex:
+            code = ex.code
+        finally:
+            XClient._raw, XClient.viewer, wipe_dms.time.sleep, sys.argv = old
+            del os.environ["XWIPE_HOME"]
+        with open(os.path.join(folder, "last_dms.json")) as f:
+            out = json.load(f)
+        archives = []
+        for name in sorted(os.listdir(folder)):
+            if name.startswith("archive-"):
+                path = os.path.join(folder, name)
+                with open(path, encoding="utf-8") as f:
+                    archives.append((os.stat(path).st_mode & 0o777, json.load(f)))
+    return out, code, printed.getvalue(), archives
+
+
+def test_dm_count():
+    print("private messages: count only")
+    x = FakeX()
+    out, code, text, archives = _run_dms(x)
+    check("both paged lists read to the end, deleted conversation left out",
+          (out["conversations"], out["can_delete"], out["messages"]) == (5, 3, 5))
+    check("what is out of reach is named",
+          out["not_covered"] == {"encrypted": 1, "empty": 0, "groups": 1})
+    check("without --go: no deletion, no archive", x.posts == [] and archives == [] and code == 0)
+    check("no id and no text in the output",
+          not re.search(r"SECRET|\b(101|102|103|104|105|777|900)\b", text))
+
+
+def test_dm_wipe():
+    print("private messages: deletion")
+    x = FakeX()
+    out, code, text, archives = _run_dms(x, "--go")
+    check("only one-to-one conversations /1.1/dm can delete are sent",
+          x.posts == ["42-101", "42-102", "42-103"])
+    check("gone from both views -> success",
+          code == 0 and out["ok"] and (out["deleted"], out["failed"]) == (3, 0))
+    check("everything deleted was archived first, encrypted events included",
+          len(archives) == 1 and [c["id"] for c in archives[0][1]["conversations"]] == x.posts
+          and len(archives[0][1]["conversations"][1]["xchat_events"]) == 2)
+    if os.name == "posix":
+        check("archive readable by its owner only", archives[0][0] == 0o600)
+    out, code, *_ = _run_dms(x, "--go")
+    check("control: second run has nothing left to delete",
+          code == 0 and out["can_delete"] == 0 and len(x.posts) == 3)
+
+
+def test_dm_outage():
+    print("private messages: outage or odd answer")
+    for label, part, answer in [
+            ("old list fails on page 2", "inbox_timeline/trusted", (503, {}, "")),
+            ("old list cut without an end", "inbox_timeline/trusted",
+             (200, {}, '{"inbox_timeline": {"status": "HAS_MORE"}}')),
+            ("XChat list fails on page 2", "GetInboxPageRequestQuery", (500, {}, "")),
+            ("XChat list cut without an end", "GetInboxPageRequestQuery",
+             (200, {}, '{"data": {"get_inbox_page": {"items": []}}}')),
+            ("XChat errors next to data", "GetInboxPageRequestQuery",
+             (200, {}, '{"errors": [{}], "data": {"get_inbox_page": {"items": [], "inboxCursor":'
+                       ' {"__typename": "XChatGetInboxPageEndCursor"}}}}')),
+            ("answer that is not JSON", "inbox_initial_state", (200, {}, "<html>")),
+            ("empty JSON object", "inbox_initial_state", (200, {}, "{}"))]:
+        x = FakeX()
+        x.broken[part] = answer
+        out, code, *_ = _run_dms(x, "--go")
+        check("%s -> failure, no count, no deletion" % label,
+              code == 1 and not out["ok"] and "conversations" not in out and x.posts == [])
+
+
+def test_dm_refused():
+    print("private messages: deletion refused")
+    x = FakeX()
+    x.refuse = True
+    out, code, text, _ = _run_dms(x, "--go")
+    check("HTTP 400 -> failure", code == 1 and not out["ok"] and out["failed"] == 3
+          and out.get("refused") == {"HTTP 400": 3})
+    check("the body of the refusal is not printed", "SECRET" not in text)
+
+
+def test_dm_still_there():
+    print("private messages: still there after a 200")
+    x = FakeX()
+    x.sticky = True
+    out, code, *_ = _run_dms(x, "--go")
+    check("200 but still listed -> failure",
+          code == 1 and not out["ok"] and (out["deleted"], out["failed"]) == (0, 3))
+
+
+def test_dm_no_archive_no_deletion():
+    print("private messages: unreadable history")
+    x = FakeX()
+    x.broken["/dm/conversation/42-103.json"] = (500, {}, "")
+    out, code, _, archives = _run_dms(x, "--go")
+    check("one history missing -> nothing deleted", code == 1 and x.posts == [] and archives == [])
+
+
+def test_dm_wrong_session():
+    print("private messages: wrong session")
+    x = FakeX()
+    out, code, *_ = _run_dms(x, "--go", viewer="43")
+    check("session of another account -> nothing deleted", code == 1 and x.posts == [])
+
+
+def test_dm_every():
+    print("private messages: --every")
+    now = int(wipe_dms.time.time())
+    x = FakeX()
+    _run_dms(x, "--go", "--every", "94", last={"ok": True, "go": True, "at": now - 3600})
+    check("last success one hour ago -> nothing sent", x.posts == [])
+    _run_dms(x, "--go", "--every", "94", last={"ok": False, "go": True, "at": now - 3600})
+    check("control: last run failed -> runs again", len(x.posts) == 3)
+
+
 def main():
     for fn in (test_import_formats, test_seal, test_store_roundtrip,
                test_partition_method, test_shred_archives, test_result_summary,
                test_incomplete_read_is_not_success,
                test_dead_network_is_not_success, test_network_errors_are_xerror,
                test_stale_done_state, test_stop_keeps_unprocessed_rows,
-               test_manual_rt_is_a_tweet):
+               test_manual_rt_is_a_tweet, test_dm_count, test_dm_wipe,
+               test_dm_outage, test_dm_refused, test_dm_still_there,
+               test_dm_no_archive_no_deletion, test_dm_wrong_session, test_dm_every):
         fn()
     print("\n%d passe(s), %d echec(s)" % (PASS, FAIL))
     return 1 if FAIL else 0

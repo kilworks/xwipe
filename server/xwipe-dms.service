@@ -1,0 +1,13 @@
+[Unit]
+Description=XWipe: delete private conversations every 94 h
+After=network-online.target
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/xwipe
+# Without --go: counts only. Add --go once the owner has agreed.
+ExecStart=/usr/bin/python3 wipe_dms.py <rest_id> --every 94
+Nice=19
+CPUQuota=20%
+MemoryMax=300M
+TimeoutStartSec=3600
