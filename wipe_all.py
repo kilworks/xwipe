@@ -70,7 +70,7 @@ def main():
             res = engine.delete_selection(todo)
             out.update(deleted=res.deleted, failed=res.failed, unverified=res.unverified)
             print(res.summary(), *res.errors, sep="\n")
-        out["ok"] = not out.get("failed") and not missed
+        out["ok"] = not (out.get("failed") or out.get("unverified") or missed)
     except XError as ex:
         out["error"] = "%s: %s" % (type(ex).__name__, ex)
     with open(path, "w", encoding="utf-8") as f:
