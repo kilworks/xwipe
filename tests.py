@@ -6,6 +6,7 @@ casse est bien rejete, sinon un test peut etre vert sans rien prouver.
     python tests.py
 """
 import contextlib
+import email.utils
 import http.client
 import io
 import base64
@@ -16,6 +17,7 @@ import struct
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +28,7 @@ from xwipe.api import TIMELINES, XClient, XError  # noqa: E402
 from xwipe.app import App  # noqa: E402  (importer ne cree aucune fenetre)
 import wipe_all  # noqa: E402
 import wipe_dms  # noqa: E402
+import wipe_recent  # noqa: E402
 
 PASS, FAIL = 0, 0
 
@@ -233,22 +236,29 @@ def test_result_summary():
           "5 supprime(s)" in r.summary() and "1 en echec" in r.summary())
 
 
+def _bundle(missing=()):
+    return "".join('queryId:"q",operationName:"%s",' % n for n in
+                   [t[0] for t in TIMELINES] + ["Likes", "TweetResultByRestId", "DeleteTweet"]
+                   if n not in missing)
+
+
 def _fake_x(graphql):
     """XClient._raw hors ligne : sert un bundle factice, delegue le GraphQL."""
-    bundle = "".join('queryId:"q",operationName:"%s",' % n for n in
-                     [t[0] for t in TIMELINES] + ["Likes", "TweetResultByRestId", "DeleteTweet"])
-
     def raw(self, url, **kw):
-        return (200, {}, bundle) if url.endswith(".js") else graphql(url)
+        return (200, {}, _bundle()) if url.endswith(".js") else graphql(url)
     return raw
 
 
+EMPTY = '{"data":{"user":{"result":{"timeline":{"timeline":{"instructions":[]}}}}}}'
+
+
 def _run_wipe_all(raw):
-    old_raw, old_argv = XClient._raw, sys.argv
+    old_raw, old_argv, old_sleep = XClient._raw, sys.argv, wipe_all.time.sleep
     with tempfile.TemporaryDirectory() as d:
         os.environ["XWIPE_HOME"] = d
         acct.upsert_account("111", "alice", "Alice", AUTH, CT0)
         XClient._raw, sys.argv = raw, ["wipe_all.py", "111", "--go"]
+        wipe_all.time.sleep = lambda s: None
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 try:
@@ -258,7 +268,7 @@ def _run_wipe_all(raw):
             with open(os.path.join(d, "accounts", "111", "last.json")) as f:
                 return json.load(f)
         finally:
-            XClient._raw, sys.argv = old_raw, old_argv
+            XClient._raw, sys.argv, wipe_all.time.sleep = old_raw, old_argv, old_sleep
             del os.environ["XWIPE_HOME"]
 
 
@@ -271,10 +281,10 @@ def test_incomplete_read_is_not_success():
           _run_wipe_all(_fake_x(lambda url: (200, {}, part)))["ok"] is False)
     # temoin : un compte reellement vide reste un succes
     check("temoin: compte vide -> succes",
-          _run_wipe_all(_fake_x(lambda url: (200, {}, '{"data":{}}')))["ok"] is True)
+          _run_wipe_all(_fake_x(lambda url: (200, {}, EMPTY)))["ok"] is True)
     # les likes ne sont pas effaces par wipe_all : leur panne ne compte pas
     check("temoin: seule la timeline Likes en panne -> succes", _run_wipe_all(_fake_x(
-        lambda url: (503, {}, "") if "/Likes?" in url else (200, {}, '{"data":{}}')))["ok"] is True)
+        lambda url: (503, {}, "") if "/Likes?" in url else (200, {}, EMPTY)))["ok"] is True)
 
 
 def test_dead_network_is_not_success():
@@ -286,6 +296,182 @@ def test_dead_network_is_not_success():
     html = _fake_x(lambda url: (200, {}, "<html>"))
     check("reponse 200 illisible -> echec note dans last.json",
           _run_wipe_all(html)["ok"] is False)
+
+
+class FakeTimelines:
+    """X servi par XClient._raw : des tweets, des listes paginees, des pannes au choix."""
+
+    def __init__(self, posts, feeds, *, broken=None, sticky=False, missing=()):
+        self.posts = {i: {"user_id_str": "111", "full_text": "x", **lg} for i, lg in posts.items()}
+        self.online, self.feeds = set(posts), feeds
+        self.broken, self.sticky, self.missing = broken or {}, sticky, missing
+        self.sent = []
+
+    def tweet(self, i, listed):
+        lg = dict(self.posts[i])
+        if listed and lg.pop("source_hidden", None):  # X l'omet parfois dans les listes
+            lg.pop("retweeted_status_result", None)
+        return {"__typename": "Tweet", "rest_id": i, "legacy": lg}
+
+    def raw(self, url, *, data=None, **kw):
+        if url.endswith(".js"):
+            return 200, {}, _bundle(self.missing)
+        op = re.search(r"/graphql/q/(\w+)", url).group(1)
+        if op == "DeleteTweet":
+            tid = json.loads(data)["variables"]["tweet_id"]
+            self.sent.append(tid)
+            if op in self.broken:
+                return self.broken[op]
+            if not self.sticky:
+                self.online.discard(tid)
+            return 200, {}, '{"data":{"delete_tweet":{"tweet_results":{}}}}'
+        var = json.loads(urllib.parse.parse_qs(url.split("?", 1)[1])["variables"][0])
+        page = int(var.get("cursor", 0))
+        for key in (op, "%s#%d" % (op, page)):
+            if key in self.broken:
+                return self.broken[key]
+        if op == "TweetResultByRestId":
+            i = var["tweetId"]
+            res = {"result": self.tweet(i, False)} if i in self.online else {}
+            return 200, {}, json.dumps({"data": {"tweetResult": res}})
+        pages = self.feeds.get(op) or [[]]
+        entries = [{"content": {"entryType": "TimelineTimelineItem", "itemContent": {
+            "tweet_results": {"result": self.tweet(i, True)}}}} for i in pages[page]]
+        if page + 1 < len(pages):
+            entries.append({"content": {"entryType": "TimelineTimelineCursor",
+                                        "cursorType": "Bottom", "value": str(page + 1)}})
+        return 200, {}, json.dumps({"data": {"user": {"result": {"timeline": {"timeline": {
+            "instructions": [{"entries": entries}]}}}}}})
+
+
+ONE = {"UserTweets": [["1"]]}
+DOWN = (503, {}, "")
+
+
+def test_refused_or_unverified_is_not_success():
+    print("suppression refusee ou non verifiable")
+    x = FakeTimelines({"1": {}}, ONE)
+    out = _run_wipe_all(x.raw)
+    check("temoin: X obeit -> succes", out["ok"] and out["deleted"] == 1 and not x.online)
+    out = _run_wipe_all(FakeTimelines(
+        {"1": {}}, ONE, broken={"DeleteTweet": DOWN, "TweetResultByRestId": DOWN}).raw)
+    check("tout en 503 -> echec, rien d'annonce supprime",
+          not out["ok"] and (out["deleted"], out["failed"]) == (0, 1))
+    out = _run_wipe_all(FakeTimelines(
+        {"1": {}}, ONE, sticky=True, broken={"TweetResultByRestId": DOWN}).raw)
+    check("200 menteur et verification en panne -> pas un succes",
+          not out["ok"] and (out["deleted"], out["unverified"]) == (0, 1))
+    partial = (200, {}, '{"data":{"tweetResult":{}},"errors":[{"message":"Timeout"}]}')
+    out = _run_wipe_all(FakeTimelines(
+        {"1": {}}, ONE, sticky=True, broken={"TweetResultByRestId": partial}).raw)
+    check("relecture en erreur partielle -> pas prise pour une disparition",
+          not out["ok"] and (out["deleted"], out["unverified"]) == (0, 1))
+    x = FakeTimelines({"1": {}}, ONE, broken={"DeleteTweet": (200, {}, '{"errors":[{}]}')})
+    x.online.clear()
+    out = _run_wipe_all(x.raw)
+    check("temoin: refus sur un tweet deja disparu (liste en retard) -> succes",
+          out["ok"] and out["failed"] == 0)
+
+
+def test_verify_never_overclaims():
+    print("message de verification")
+    recs = [{"id": "1", "kind": "tweet"}]
+    for label, answers, stop in [("relecture muette", [None], False),
+                                 ("survivant puis relecture muette", [True, None], False),
+                                 ("arret avant la relecture", [], True)]:
+        c, logs = MiniClient(), []
+        c.exists = lambda tid, a=list(answers): a.pop(0)
+        res = Engine(c, "42", MiniStore(), log=lambda m, *_: logs.append(m),
+                     should_stop=lambda: stop and bool(c.deleted)).delete_selection(recs, delay=0)
+        check("%s -> non verifie, jamais 'bien supprime'" % label,
+              (res.deleted, res.failed, res.unverified) == (0, 0, 1) and "1" not in res.removed
+              and not any("bien supprime" in m for m in logs))
+    logs = []
+    Engine(MiniClient(), "42", MiniStore(), log=lambda m, *_: logs.append(m)
+           ).delete_selection(recs, delay=0)
+    check("temoin: disparition vue -> 'bien supprime'", any("bien supprime" in m for m in logs))
+
+
+def test_lists_read_to_the_end():
+    print("listes lues jusqu'au bout")
+    ids = [str(i) for i in range(1, 6)]
+    x = FakeTimelines({i: {} for i in ids}, {
+        "UserTweets": [["1"], ["2"], ["3"], ["4"]],
+        "UserRepliesTimeline": [["1"], ["2"], ["3"], ["4"], ["5"]]})
+    _run_wipe_all(x.raw)
+    check("reponse apres trois pages deja vues ailleurs -> trouvee et effacee", not x.online)
+    x = FakeTimelines({"1": {}}, ONE, missing=("UserRepliesTimeline",))
+    out = _run_wipe_all(x.raw)
+    check("liste des reponses absente du client X -> pas un succes",
+          not out["ok"] and out["incomplete"] == ["replies"])
+    gone = (200, {}, '{"data":{"user":{"result":{"__typename":"UserUnavailable"}}}}')
+    check("compte rendu indisponible, sans erreur -> pas un succes", not _run_wipe_all(
+        FakeTimelines({}, {}, broken={op: gone for op, _ in TIMELINES}).raw)["ok"])
+    x = FakeTimelines({"1": {}, "2": {}}, {"UserTweets": [["1"], ["2"]]},
+                      broken={"UserTweets#1": (200, {}, '{"data":{}}')})
+    check("page 2 vide de toute liste -> pas un succes", not _run_wipe_all(x.raw)["ok"])
+    old, XClient._raw = XClient._raw, FakeTimelines(
+        {i: {} for i in ids}, {"UserTweets": [[i] for i in ids]}).raw
+    try:
+        for pages, want in ((2, {"tweets"}), (5, set())):
+            c = XClient(AUTH, CT0)
+            c.scan("111", max_pages=pages, page_delay=0)
+            check("plafond de %d pages sur 5 -> incomplet: %s" % (pages, sorted(want)),
+                  c.incomplete == want)
+    finally:
+        XClient._raw = old
+
+
+def test_manual_rt_is_wiped():
+    print("'RT @' tape a la main, passage complet")
+    source = {"retweeted_status_result": {"result": {"__typename": "Tweet", "rest_id": "900"}}}
+    posts = {"1": {"full_text": "RT @bob: tape"}, "2": {"full_text": "RT @bob: vrai", **source},
+             "3": {"full_text": "RT @bob: vrai", "source_hidden": True, **source}}
+    feeds = {"UserTweets": [["1", "2", "3"]]}
+    x = FakeTimelines(posts, feeds)
+    out = _run_wipe_all(x.raw)
+    check("le tweet tape est efface", out["ok"] and "1" not in x.online)
+    check("temoin: les vrais retweets ne sont jamais envoyes", set(x.sent) <= {"1"})
+    x = FakeTimelines(posts, feeds, broken={"TweetResultByRestId": DOWN})
+    out = _run_wipe_all(x.raw)
+    check("nature illisible -> rien d'envoye, pas un succes", x.sent == [] and not out["ok"])
+
+
+def _run_wipe_recent(x):
+    """(code de sortie, texte affiche) d'un wipe_recent --go."""
+    for post in x.posts.values():
+        post["created_at"] = email.utils.formatdate()
+    old, here, printed = (XClient._raw, sys.argv, wipe_recent.time.sleep), os.getcwd(), io.StringIO()
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["XWIPE_HOME"] = d
+        acct.upsert_account("111", "alice", "Alice", AUTH, CT0)
+        XClient._raw, sys.argv = x.raw, ["wipe_recent.py", "alice", "38", "--go"]
+        wipe_recent.time.sleep = lambda s: None
+        os.chdir(d)
+        try:
+            with contextlib.redirect_stdout(printed):
+                wipe_recent.main()
+            code = 0
+        except SystemExit as ex:
+            code = ex.code
+        except Exception as ex:
+            code = type(ex).__name__
+        finally:
+            os.chdir(here)
+            XClient._raw, sys.argv, wipe_recent.time.sleep = old
+            del os.environ["XWIPE_HOME"]
+    return code, printed.getvalue()
+
+
+def test_wipe_recent():
+    print("wipe_recent")
+    x = FakeTimelines({"1": {}}, ONE)
+    check("temoin: X obeit -> sortie 0", _run_wipe_recent(x)[0] == 0 and not x.online)
+    code, text = _run_wipe_recent(FakeTimelines({"1": {}}, ONE, sticky=True))
+    check("200 menteur -> sortie 1, rien d'annonce supprime",
+          code == 1 and "0 supprime(s)" in text)
+    code, _ = _run_wipe_recent(FakeTimelines({"1": {}}, ONE, broken={"UserRepliesTimeline": DOWN}))
+    check("liste en panne -> sortie 1 sans plantage (recu %s)" % code, code == 1)
 
 
 class CutBody(io.BytesIO):
@@ -371,8 +557,26 @@ def test_stop_keeps_unprocessed_rows():
     ui = Nop()
     ui.records, ui.checked, ui.status = list(recs), set(), Nop()
     App._on_result(ui, res)
-    check("les elements non traites restent dans la liste",
-          [r["id"] for r in ui.records] == ["2", "3"])
+    check("les elements non traites ou non verifies restent dans la liste",
+          [r["id"] for r in ui.records] == ["1", "2", "3"])
+
+
+def test_app_does_not_say_done():
+    print("mot de la fin dans l'appli")
+    for removed, word in (({"1"}, "Incomplet"), ({"1", "2"}, "Termine")):
+        said = []
+
+        class Ui:
+            records, checked = [{"id": "1"}, {"id": "2"}], {"1", "2"}
+            status = type("S", (), {"configure": lambda self, text: said.append(text)})()
+            _repopulate = lambda self: None
+            log = lambda self, msg, level: said.append(msg)
+
+        res = Result()
+        res.removed = removed
+        App._on_result(Ui(), res)
+        check("%d element(s) sur 2 retires -> %s" % (len(removed), word),
+              all(t.startswith(word) for t in said) and len(said) == 2)
 
 
 def test_manual_rt_is_a_tweet():
@@ -619,6 +823,9 @@ def main():
                test_incomplete_read_is_not_success,
                test_dead_network_is_not_success, test_network_errors_are_xerror,
                test_stale_done_state, test_stop_keeps_unprocessed_rows,
+               test_refused_or_unverified_is_not_success, test_verify_never_overclaims,
+               test_lists_read_to_the_end, test_manual_rt_is_wiped, test_wipe_recent,
+               test_app_does_not_say_done,
                test_manual_rt_is_a_tweet, test_rate_limit_wait, test_dm_count, test_dm_wipe,
                test_dm_outage, test_dm_refused, test_dm_still_there,
                test_dm_no_archive_no_deletion, test_dm_wrong_session, test_dm_every):

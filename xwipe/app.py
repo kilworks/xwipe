@@ -666,12 +666,13 @@ class App(tk.Tk):
             self.status.configure(text="Verification %d / %d" % (cur, tot))
 
     def _on_result(self, res):
+        word = "Incomplet" if self.checked - res.removed else "Termine"
         self.records = [r for r in self.records if r["id"] not in res.removed]
         self.checked.clear()
         self._repopulate()
         msg = res.summary()
-        self.log("Termine : " + msg, "ok" if not res.failed else "warn")
-        self.status.configure(text="Termine : " + msg)
+        self.log("%s : %s" % (word, msg), "ok" if word == "Termine" else "warn")
+        self.status.configure(text="%s : %s" % (word, msg))
         if res.errors:
             messagebox.showwarning(
                 "Termine avec des restes",

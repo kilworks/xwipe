@@ -408,7 +408,11 @@ class XClient:
             self.op(op_name)
         except XError as ex:
             self._log("%s indisponible: %s" % (op_name, ex), "warn")
+            self.incomplete.add(label)
             return
+        def read_here():
+            return sum(label in r["sources"] for r in seen.values())
+
         cursor, page, barren = None, 0, 0
         while True:
             if self._should_stop():
@@ -426,12 +430,12 @@ class XClient:
                 self.incomplete.add(label)
                 break
             instructions = self._find_instructions(data)
-            if instructions is None and data.get("errors"):
-                # `data` present mais sans timeline : page en erreur, pas une fin.
+            if instructions is None:
+                # Reponse sans timeline : page en erreur, ni une fin ni un compte vide.
                 self._log("%s page %d: page en erreur" % (op_name, page), "warn")
                 self.incomplete.add(label)
                 break
-            before = len(seen)
+            before, mine = len(seen), read_here()
             bottom = self._walk(instructions, owner_id, seen, label,
                                 like_mode=like_mode)
             added = len(seen) - before
@@ -440,13 +444,15 @@ class XClient:
             # `seen` est partage entre les timelines : les premieres pages d'une
             # timeline sont souvent deja couvertes par la precedente. Une page
             # sans element neuf ne signifie donc pas la fin -- seul le curseur
-            # tranche. On tolere quelques pages steriles d'affilee.
-            barren = barren + 1 if added == 0 else 0
+            # tranche. On tolere quelques pages steriles d'affilee, comptees sur
+            # cette timeline seule.
+            barren = barren + 1 if read_here() == mine else 0
             if not bottom or bottom == cursor or barren >= 3:
                 break
             cursor = bottom
             if page >= max_pages:
                 self._log("garde-fou: %d pages sur %s" % (max_pages, op_name), "warn")
+                self.incomplete.add(label)
                 break
             time.sleep(page_delay)
 
@@ -462,9 +468,7 @@ class XClient:
         """
         self.incomplete = set()
         # Sans bundle rien n'est lisible : echec franc, pas un compte "vide".
-        js = self.bundle()
-        if not any('operationName:"%s"' % op in js for op, _ in TIMELINES):
-            self.incomplete.add("tweets")
+        self.bundle()
         seen: dict[str, dict] = {}
         owned = {"userId": owner_id, "count": 100, "includePromotedContent": False,
                  "withCommunity": True, "withVoice": True, "withV2Timeline": True}
@@ -480,6 +484,22 @@ class XClient:
             self._paginate("Likes", likes, owner_id, seen, "like", like_mode=True,
                            max_pages=max_pages, page_delay=page_delay, progress=progress)
         out = list(seen.values())
+        # "RT @" sans tweet source : retweet mal decrit par la liste, ou tweet tape
+        # a la main. Seule la relecture par l'id tranche.
+        for rec in out:
+            if rec["kind"] != "retweet" or rec["source_id"] or self._should_stop():
+                continue
+            try:
+                rec["source_id"] = self.source_of(rec["id"])
+            except AuthError:
+                raise
+            except XError as ex:
+                self._log(str(ex), "warn")
+                self.incomplete.add("tweets")
+                continue
+            if rec["source_id"] == "":
+                rec["kind"], rec["source_id"] = "tweet", None
+            time.sleep(min(0.35, page_delay))
         out.sort(key=lambda r: int(r["id"]), reverse=True)
         return out
 
@@ -515,15 +535,21 @@ class XClient:
             raise
         except XError:
             return None
-        return ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
+        res = ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
+        # Rien de lisible a cote d'une erreur : indetermine, pas "disparu".
+        return None if data.get("errors") and not res else res
 
     def source_of(self, retweet_id: str) -> str | None:
         """Id du tweet source, relu par l'id : les timelines l'omettent parfois.
 
         "" : tweet lu et ce n'est pas un retweet ("RT @" tape a la main).
-        None : indetermine.
+        None : disparu, ou retweet dont la source est illisible.
+        XError : X n'a pas repondu.
         """
-        tw = self._unwrap(self._tweet_result(retweet_id)) or {}
+        res = self._tweet_result(retweet_id)
+        if res is None:
+            raise XError("un \"RT @\" n'a pas pu etre relu, nature inconnue")
+        tw = self._unwrap(res) or {}
         legacy = tw.get("legacy")
         if not legacy:
             return None

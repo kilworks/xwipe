@@ -54,7 +54,8 @@ pasting the two values `auth_token` and `ct0` one under the other.
 2. Filter by type (tweets, replies, retweets, likes) and check what you want to
    remove. Space or Enter toggles a row; the toolbar checks or clears the view.
 3. Click Delete the selection and confirm. Removal runs, then a verification
-   pass re-checks each item and retries anything still present.
+   pass re-checks each item and retries anything still present. An item X would not
+   confirm as gone stays in the list, and the last line says `Incomplet`.
 4. Erase local backups when you are done, to remove the on-disk copy of what was
    read.
 
@@ -88,8 +89,9 @@ The last line of output is the count, also saved in `last.json`:
 
     {'at': 1798501714, 'go': True, 'ok': True, 'found': 1, 'deleted': 1, 'failed': 0, 'unverified': 0}
 
-The exit code is 1 when something failed, including a timeline of your own posts
-that could not be read to the end (listed under `incomplete`). Run it again: a
+The exit code is 1 when something failed, when X did not answer the check of a
+deleted item (counted under `unverified`, never under `deleted`), or when a timeline
+of your own posts could not be read to the end (listed under `incomplete`). Run it again: a
 failed run is not held back by `--every`.
 
 To repeat it on a schedule, put your `rest_id`, user and folder in

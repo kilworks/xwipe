@@ -172,15 +172,18 @@ class Engine:
         if kind == "retweet":
             src = rec.get("source_id") or self.client.source_of(rec["id"])
             if src == "":
-                self.client.delete_tweet(rec["id"])
+                accepted = self.client.delete_tweet(rec["id"])
             elif src:
-                self.client.undo_retweet(src)
+                accepted = self.client.undo_retweet(src)
             else:
                 raise XError("retweet sans tweet source, impossible a defaire")
         elif kind == "like":
-            self.client.undo_like(rec["id"])
+            accepted = self.client.undo_like(rec["id"])
         else:
-            self.client.delete_tweet(rec["id"])
+            accepted = self.client.delete_tweet(rec["id"])
+        # Un refus sur un element deja disparu (liste en retard) n'est pas un echec.
+        if not accepted and self._still_there(rec) is not False:
+            raise XError("suppression refusee par X")
 
     def _still_there(self, rec: dict):
         """True si l'element n'a pas ete retire, False sinon, None indetermine.
@@ -237,7 +240,7 @@ class Engine:
             time.sleep(delay)
 
         self.store.save_state(state)
-        if verify and touched and not self.should_stop():
+        if verify and touched:
             self._verify(touched, res, done, state, delay=max(0.35, delay / 3))
         return res
 
@@ -246,27 +249,27 @@ class Engine:
         """Re-interroge chaque element par son id ; retente ce qui a survecu.
 
         X est eventuellement coherent : sans cette passe on annoncerait "fini"
-        sur du contenu encore en ligne.
+        sur du contenu encore en ligne. Ce qui n'a pas pu etre relu n'est pas
+        compte comme supprime.
         """
         self.log("Verification de %d element(s)..." % len(touched), "info")
         survivors: list[dict] = []
+        unsure: list[dict] = []
         for i, rec in enumerate(touched, 1):
             if self.should_stop():
+                unsure.extend(touched[i - 1:])
                 break
             alive = self._still_there(rec)
             if alive is None:
-                res.unverified += 1
+                unsure.append(rec)
             elif alive:
                 survivors.append(rec)
             self.progress("verify", i, len(touched), "")
             time.sleep(delay)
 
-        if not survivors:
-            self.log("Verifie : tout est bien supprime", "ok")
-            return
-
-        self.log("%d element(s) encore en ligne apres un 200, nouvelle tentative"
-                 % len(survivors), "warn")
+        if survivors:
+            self.log("%d element(s) encore en ligne apres un 200, nouvelle tentative"
+                     % len(survivors), "warn")
         still: list[dict] = []
         for rec in survivors:
             if self.should_stop():
@@ -275,7 +278,10 @@ class Engine:
             try:
                 self._remove(rec)
                 time.sleep(delay)
-                if self._still_there(rec):
+                alive = self._still_there(rec)
+                if alive is None:
+                    unsure.append(rec)
+                elif alive:
                     still.append(rec)
             except XError:
                 still.append(rec)
@@ -285,9 +291,16 @@ class Engine:
             res.removed.discard(rec["id"])
             res.failed += 1
             res.errors.append("%s : toujours en ligne apres deux tentatives" % rec["id"])
+        for rec in unsure:
+            res.deleted -= 1
+            res.removed.discard(rec["id"])
+            res.unverified += 1
         self.store.save_state(state)
         if still:
             self.log("%d element(s) resistent : reessaie plus tard, X peut limiter"
                      % len(still), "warn")
-        else:
-            self.log("Verifie : tout est bien supprime apres reprise", "ok")
+        if unsure:
+            self.log("%d element(s) non verifies, peut-etre encore en ligne : relance"
+                     % len(unsure), "warn")
+        if not still and not unsure:
+            self.log("Verifie : tout est bien supprime", "ok")

@@ -12,6 +12,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 sys.path.insert(0, __file__.rsplit("\\", 1)[0])
 from xwipe import account, api
+from xwipe.engine import Engine, Store
 
 
 def parse_when(rec):
@@ -39,11 +40,14 @@ def main():
                  f"({[a['screen_name'] for a in accounts]})")
 
     auth_token, ct0 = account.credentials_of(acc)
-    x = api.XClient(auth_token, ct0, log=lambda m: print(m, flush=True))
+    log = lambda m, *_: print(m, flush=True)
+    engine = Engine(api.XClient(auth_token, ct0, log=log), acc["rest_id"],
+                    Store(account.data_dir(), acc["rest_id"]), log=log)
     cutoff = time.time() - hours * 3600
 
     print(f"scan de @{handle} (rest_id {acc['rest_id']})...")
-    items = x.scan(acc["rest_id"])
+    items = engine.scan()
+    missed = engine.client.incomplete - (set() if "--all" in sys.argv else {"like"})
     # ponytail: created_at manquant => on garde, jamais supprimer sur une date inconnue
     # ponytail: tweets+replies par defaut, --all inclut retweets et likes,
     # --replies ne garde que les reponses
@@ -73,19 +77,10 @@ def main():
         print("\nDRY-RUN. Relance avec --go pour supprimer.")
         return
 
-    ok = fail = 0
-    for r in recent:
-        kind = r.get("kind")
-        if kind == "like":
-            done = x.undo_like(r["id"])
-        elif kind == "retweet":
-            done = x.undo_retweet(r.get("source_id") or r["id"])
-        else:
-            done = x.delete_tweet(r["id"])
-        print(f"  {'OK ' if done else 'ECHEC'} {kind} {r['id']}")
-        ok, fail = (ok + 1, fail) if done else (ok, fail + 1)
-        time.sleep(0.8)
-    print(f"\n{ok} supprimes, {fail} echecs sur {len(recent)}")
+    res = engine.delete_selection(recent, delay=0.8)
+    print(res.summary(), *res.errors, sep="\n")
+    if res.failed or res.unverified or missed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
