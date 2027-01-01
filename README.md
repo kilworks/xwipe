@@ -133,7 +133,8 @@ have. So these are counted under `not_covered` and left alone:
 - `empty`: conversations still listed without any message;
 - `groups`: deleting a group conversation makes you leave the group.
 
-Delete those in the X app. They do not make the run fail, so read `not_covered`
+Delete the first two with the [browser script](#delete-encrypted-conversations-from-the-browser)
+or in the X app. They do not make the run fail, so read `not_covered`
 before calling the account empty. The result is saved in `last_dms.json`:
 
     {'at': 1798526834, 'go': False, 'ok': True, 'conversations': 6, 'can_delete': 4, 'messages': 31, 'encrypted_messages': 9, 'not_covered': {'encrypted': 1, 'empty': 0, 'groups': 1}}
@@ -149,6 +150,38 @@ X limits how fast histories can be read, so a run can pause for several minutes.
 
 To schedule it, use `server/xwipe-dms.service` and `server/xwipe-dms.timer` the
 same way as above. It does not touch `xwipe.timer`.
+
+## Delete encrypted conversations from the browser
+
+`userscript/xwipe-dms.user.js` is a [Tampermonkey](https://www.tampermonkey.net)
+script. While a tab is open on `x.com/i/chat` with chat unlocked, it deletes the
+one-to-one conversations of the list every hour, by clicking X's own "Delete
+conversation" and "Confirm". X's client signs the deletion itself: the script reads
+no passcode, key or cookie, and sends nothing on its own.
+
+1. In Tampermonkey: Create a new script, paste the file, save.
+2. Open `x.com/i/chat`, then pick **Choose the account** in the Tampermonkey menu
+   and enter the numeric id of the account. It is filled in when the list proves it.
+
+It is off until that second step. The same menu turns it off and back on, and shows
+the last result. Before acting, it checks that:
+
+- the inbox belongs to the chosen account: two different conversations share only
+  their owner, and a note to self proves it alone. With a single conversation and no
+  note to self, nothing is deleted;
+- no conversation is open, no text field has the focus, and the page got no key, click
+  or wheel for two minutes. Any of these stops a run, which starts again later;
+- X's dialog says the other people will still be able to see the conversation. If it
+  says anything else, the script does not confirm and turns itself off.
+
+Groups, notes to self, Grok chats and message requests are never touched. X must be in
+English or French. Three refusals in a row end the run until the next hour, and the
+list is read again at the end to count what is really gone. In a background tab,
+browsers slow pages down: expect about two minutes per conversation. It only sees
+conversations that are in the list.
+
+Parts of it come from [x-dm-bulk-delete](https://github.com/LLLn-J/x-dm-bulk-delete)
+(MIT, notice kept in the file).
 
 ## Limits
 
@@ -169,6 +202,9 @@ The result is `dist/XWipe.exe`.
 
 - `python tests.py` runs the offline suite (67 checks, 68 on
   Linux). No network.
+- `python test_userscript.py` runs the browser script on a fake chat page (37 checks,
+  about a minute). It needs `pip install playwright` and
+  `python -m playwright install chromium`. Nothing reaches X.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,
   so it cannot remove anything.
