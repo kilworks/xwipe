@@ -1,11 +1,33 @@
 # XWipe
 
-Delete your own tweets, replies, retweets and likes on X (Twitter), from a
-desktop app. You import an account by pasting its session cookies, read the
-account, pick what to remove, and confirm. The machine talks to x.com directly:
-no server, no API key, nothing sent anywhere else.
+Erase your own tweets, replies, retweets, likes and private messages from X
+(Twitter), from a Windows app. Sign in, tick what should go, confirm. It can then
+repeat by itself. The app talks to x.com directly: no server, no API key, nothing
+sent anywhere else.
 
-![XWipe](docs/screenshot.png)
+![The first screen of XWipe](docs/simple.png)
+
+## Three steps
+
+1. Download `XWipe.exe` from the [releases page](https://github.com/kilworks/xwipe/releases)
+   and double-click it. Nothing to install. It needs Windows 10 or 11, and Chrome or Edge.
+2. Click **Sign in to X**. A separate browser window opens on x.com: sign in there as
+   usual. It closes by itself once you are in.
+3. Tick what you want gone, click **Erase**, and read the confirmation. It says how many
+   items will go. This is permanent on X.
+
+### Windows will warn you
+
+XWipe.exe is not signed: a signing certificate costs money and this project has none. On the
+first launch SmartScreen shows "Windows protected your PC" and hides the button: click
+**More info**, then **Run anyway**. Some antivirus programs also distrust unsigned
+single-file apps.
+
+Do not take that on faith. Each release gives the SHA-256 of the file built by GitHub
+Actions from this code. Compare it with yours in PowerShell, and do not run the file if they
+differ:
+
+    Get-FileHash .\XWipe.exe
 
 ## What it does
 
@@ -17,6 +39,7 @@ no server, no API key, nothing sent anywhere else.
   prove deletion (X is eventually consistent and the timelines lag).
 - Keeps a local archive before any deletion, so you have a copy of what you
   removed. X allows no undo on its side.
+- Speaks English, or French when Windows is in French.
 
 ## Why it is built this way
 
@@ -28,36 +51,62 @@ no server, no API key, nothing sent anywhere else.
 - **Cookies encrypted at rest.** On Windows they are sealed with DPAPI, bound to
   your Windows user. A stolen file on another machine is useless.
 
-## Run it
+## How the sign-in works
 
-Download `XWipe.exe` and double-click. It is a single standalone file, no
-install, no dependency.
+XWipe starts your Chrome, or else Edge, on an empty profile in its own folder. Your usual
+profile is never opened. You type your password on x.com, and XWipe does not read it: it only
+reads the cookies of x.com in that window, over a debugging port picked at random and open to
+this PC only. The port closes with the window and the profile is deleted right after. While
+the window is open, another program running on your PC could use that port too.
 
-To run from source (Python 3, standard library only, needs tkinter):
+The session is then kept encrypted in `%APPDATA%\XWipe`. **Sign out** erases it from the PC.
 
-    python -m xwipe
+If the window does not work for you, **Paste cookies instead** accepts an export from the
+EditThisCookie extension, a raw `Cookie:` header from the browser dev tools, or the two values
+`auth_token` and `ct0` one under the other.
 
-## Import an account
+## What the first screen erases
 
-The simplest path uses the EditThisCookie browser extension:
+Tweets and replies are ticked. Retweets, likes and private messages are not, and are never
+touched unless you tick them. The number on the button is what will be erased, no more.
 
-1. Open x.com while logged into the account.
-2. Click the EditThisCookie icon, then Export.
-3. Paste the whole export into XWipe. It finds `auth_token` and `ct0` on its own.
+The last line gives the exact result. `Incomplete` means that something failed, or that X
+would not confirm it is gone: those items stay in the list, so count again and erase again.
 
-A raw `Cookie:` header copied from the browser dev tools works too, as does
-pasting the two values `auth_token` and `ct0` one under the other.
+**Choose one by one** opens the detailed screen: filter by type, tick rows with Space or
+Enter, then erase the selection. **Erase backups** there deletes the local copies.
 
-## Use it
+![The detailed screen](docs/screenshot.png)
 
-1. Pick the account, click Read the account.
-2. Filter by type (tweets, replies, retweets, likes) and check what you want to
-   remove. Space or Enter toggles a row; the toolbar checks or clears the view.
-3. Click Delete the selection and confirm. Removal runs, then a verification
-   pass re-checks each item and retries anything still present. An item X would not
-   confirm as gone stays in the list, and the last line says `Incomplet`.
-4. Erase local backups when you are done, to remove the on-disk copy of what was
-   read.
+### Private messages
+
+Erasing a conversation removes it for you only: **the other person keeps their copy**. XWipe
+cannot erase end-to-end encrypted conversations and never leaves a group. The screen says how
+many of each were left alone.
+
+To have messages vanish on both sides, X Chat has its own "Disappearing messages" setting, for
+each conversation. It applies to new messages, for every participant
+([X Help Center](https://help.x.com/en/using-x/about-chat),
+[X API documentation](https://docs.x.com/x-api/chat/turn-on-disappearing-messages-in-a-chat-conversation)).
+The **Disappearing messages** button shows where it is. XWipe cannot switch it on and never asks
+for your X Chat passcode.
+
+## Repeat automatically
+
+Tick **Repeat automatically** and choose every hour, every day or every week. From then on,
+**every new tweet you post is erased** without asking, along with the other kinds that were
+ticked at that moment.
+
+- It is a scheduled task of your Windows user, named `XWipe-<account number>`. It needs no
+  administrator rights, opens no window, and runs while the PC is on and you are logged in.
+- Untick the box to remove the task. Do it before deleting `XWipe.exe`. If you move the file,
+  open it once from its new place so the task follows.
+- If X ends your session, the task removes itself and a notification tells you to sign in again.
+- With private messages ticked, every 10 minutes is offered as well. Posts stay hourly. X does not publish
+  the limits of these requests, so if it answers "too many requests", XWipe finishes the pass and
+  then waits an hour. One hour is the default. On the test server, a pass with nothing new costs
+  7 requests.
+- Only what is erased is copied to the local archive.
 
 ## Wipe everything from a server
 
@@ -154,24 +203,39 @@ same way as above. It does not touch `xwipe.timer`.
 
 - X caps the profile history it serves at roughly 3200 posts per timeline. Past
   that server-side ceiling, no client can reach further back.
-- The window runs on Windows only and its interface is French. `wipe_all.py`
-  and `wipe_dms.py` also run on Linux.
+- The window runs on Windows only. `wipe_all.py` and `wipe_dms.py` also run on Linux.
+- The window works with the keyboard alone, but screen readers cannot read it: the
+  toolkit it is built on (Tk 8.6) gives them nothing.
 - Not affiliated with X. You act on an account whose session you hold, and
   deletion on X is permanent.
 
-## Build
+## Run from source and build
 
+Python 3 with tkinter. The sign-in window needs `websocket-client`; the rest is the standard
+library.
+
+    pip install -r requirements-build.txt
+    python -m xwipe
     python -m PyInstaller xwipe.spec --noconfirm --clean
 
-The result is `dist/XWipe.exe`.
+The result is `dist/XWipe.exe`. GitHub Actions does the same on every pull request
+(`.github/workflows/build.yml`) and prints the SHA-256.
 
 ## Tests
 
-- `python tests.py` runs the offline suite (67 checks, 68 on
-  Linux). No network.
+- `python tests.py` runs the offline suite (137 checks on Windows). No network.
+- `e2e_windows.py` runs in GitHub Actions only. It drives the built exe with the keyboard, on
+  a fresh Windows, against a fake x.com: sign-in, erase, scheduled task, expired session.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only
   integration test against a real account. The destructive methods are trapped,
   so it cannot remove anything.
+
+## Borrowed work
+
+The sign-in window adapts the browser launch and shutdown of
+[gemini-notebook-mcp-cli](https://github.com/jacob-bd/gemini-notebook-mcp-cli) (MIT,
+Jacob Ben-David). The exe includes
+[websocket-client](https://github.com/websocket-client/websocket-client) (Apache-2.0).
 
 ## License
 

@@ -1,6 +1,8 @@
-# PyInstaller spec — XWipe, executable Windows autonome, un seul fichier.
+# PyInstaller spec: XWipe, executable Windows autonome, un seul fichier.
 # Build : python -m PyInstaller xwipe.spec --noconfirm
 # -*- mode: python ; coding: utf-8 -*-
+
+from PyInstaller.utils.hooks import copy_metadata
 
 block_cipher = None
 
@@ -8,7 +10,7 @@ a = Analysis(
     ["run.py"],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=copy_metadata("websocket-client"),  # its Apache-2.0 licence
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

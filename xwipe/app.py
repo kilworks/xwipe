@@ -4,8 +4,8 @@ Le reseau tourne sur un thread de fond ; l'interface ne parle qu'a une file de
 messages relue par `after`, donc elle ne gele jamais et rien ne touche a un
 widget depuis un autre thread.
 
-Flux : importer un compte (coller les cookies) -> lire le compte -> cocher ce
-qu'on veut retirer -> confirmer -> suppression puis verification.
+Deux ecrans dans une fenetre : l'ecran simple (simple.py) et l'ecran detaille, ou
+l'on coche ligne par ligne. Les deux partagent comptes, lecture et suppression.
 
 Design : palette verifiee AA (contrast.py du kit UX), un seul accent, un seul
 danger, une echelle d'espacement. Surfaces par profondeur (page < table/journal),
@@ -14,6 +14,7 @@ separations a la hairline plutot qu'au trait colore.
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 
@@ -21,12 +22,26 @@ import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 
 from . import account as acct
+from . import auto, login
 from .api import AuthError, XClient, XError
 from .engine import CATEGORIES, Engine, Store
+from .i18n import _, count, num, say
+from .simple import Simple
 
 APP_TITLE = "XWipe"
 CHECK_ON = "☑"   # case cochee (symbole geometrique, pas un emoji)
 CHECK_OFF = "☐"  # case vide
+LABELS = {"tweet": "Tweets", "reply": "Replies", "retweet": "Retweets", "like": "Likes"}
+UNITS = (("tweet", "tweet", "tweets"), ("reply", "reply", "replies"),
+         ("retweet", "retweet", "retweets"), ("like", "like", "likes"))
+
+
+def _by_kind(records, sep):
+    """"3 tweets, 1 reply" : les types absents sont tus."""
+    by = {k: 0 for k, _one, _many in UNITS}
+    for r in records:
+        by[r["kind"]] = by.get(r["kind"], 0) + 1
+    return sep.join(count(by[k], _(one), _(many)) for k, one, many in UNITS if by[k])
 
 # --- systeme de design -------------------------------------------------------
 # Contrastes verifies avec le contrast.py du kit UX : texte 16/9.3/5.2:1,
@@ -44,7 +59,7 @@ C = {
     "accentH": "#2f6fe0",  # accent survol
     "accentT": "#4c9aff",  # accent en texte / selection (6.6:1)
     "danger":  "#da3633",  # blanc dessus = 4.61:1
-    "dangerH": "#e5484d",
+    "dangerH": "#c42f2c",
     "ok":      "#3fb950",
     "warn":    "#d29922",
     "on":      "#ffffff",
@@ -84,7 +99,7 @@ class Worker(threading.Thread):
         except XError as ex:
             self._q.put(("error", str(ex)))
         except Exception as ex:  # dernier filet, l'interface ne doit jamais mourir
-            self._q.put(("error", "erreur inattendue : %s" % ex))
+            self._q.put(("error", _("Unexpected error: %s") % ex))
         finally:
             self._q.put(("done", None))
 
@@ -97,11 +112,11 @@ def _hr(parent, color=C["line"]):
 
 
 class App(tk.Tk):
+    LINE, PAGE = C["line"], C["page"]
+
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1080x720")
-        self.minsize(920, 600)
 
         self.q: queue.Queue = queue.Queue()
         self.worker: Worker | None = None
@@ -109,11 +124,23 @@ class App(tk.Tk):
         self.checked: set[str] = set()
         self.row_by_iid: dict[str, dict] = {}
         self.current: dict | None = None
+        self.scanned = False         # `records` vient d'une lecture de ce compte
+        self.dm: dict | None = None  # inventaire des messages prives, None = pas lu
+        self.auto_on = False
+        self._erasing = False
+        self._then = None            # suite a lancer quand le travail en cours finit
+        self.status_var = tk.StringVar(value=_("Ready."))
+        self.account_var = tk.StringVar()
         self._gen = 0                # generation, pour annuler un remplissage en cours
         self._pending: list[dict] = []  # lignes filtrees a inserer par lots
 
         self._build_style()
-        self._build_layout()
+        self.detail = ttk.Frame(self)
+        self._build_layout(self.detail)
+        self.simple = Simple(self)
+        # Entree actionne le bouton au clavier, comme Espace (Tk ne lie qu'Espace).
+        self.bind_class("TButton", "<Return>", lambda e: e.widget.invoke())
+        self.show_simple()
         self._refresh_accounts()
         self.after(80, self._pump)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -157,6 +184,10 @@ class App(tk.Tk):
         s.configure("Accent.TButton", padding=(18, 9), font=(FF_SEMI, 10))
         s.configure("Danger.TButton", padding=(16, 9), font=(FF_SEMI, 10))
 
+        s.configure("Big.TCheckbutton", font=(FF, 11), foreground=C["text"],
+                    indicatorsize=16, indicatormargin=(2, 4, 10, 4))
+        s.configure("Number.TLabel", foreground=C["text"], font=(FF_SEMI, 11))
+
         s.configure("TCombobox", fieldbackground=C["sunken"], background=C["ghost"],
                     foreground=C["text"], arrowcolor=C["text2"],
                     bordercolor=C["line2"], borderwidth=1, padding=(10, 7))
@@ -186,64 +217,81 @@ class App(tk.Tk):
 
     # ----------------------------------------------------------------- layout
 
-    def _build_layout(self):
+    def show_simple(self):
+        self.detail.pack_forget()
+        self.simple.pack(fill="both", expand=True)
+        self.minsize(640, 640)
+        self.geometry("640x700")
+        self.simple.sync()
+
+    def show_detail(self):
+        self.simple.pack_forget()
+        self.detail.pack(fill="both", expand=True)
+        self.minsize(920, 600)
+        self.geometry("1080x720")
+        self._repopulate()
+
+    def _build_layout(self, root):
         # -- Entete : identite du produit, une phrase concrete ----------------
-        head = ttk.Frame(self, padding=(SP["xl"], SP["lg"], SP["xl"], SP["md"]))
+        head = ttk.Frame(root, padding=(SP["xl"], SP["lg"], SP["xl"], SP["md"]))
         head.pack(fill="x")
         ttk.Label(head, text="XWipe", style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="  supprime tes tweets, reponses, retweets et likes sur X",
+        ttk.Label(head, text=_("  tick exactly what to erase"),
                   style="Muted.TLabel").pack(side="left", pady=(6, 0))
+        ttk.Button(head, text=_("← Back"), style="Ghost.TButton",
+                   command=self.show_simple).pack(side="right")
 
         # -- Barre compte : la 1re etape, action primaire a droite ------------
-        acct_bar = ttk.Frame(self, padding=(SP["xl"], 0, SP["xl"], SP["md"]))
+        acct_bar = ttk.Frame(root, padding=(SP["xl"], 0, SP["xl"], SP["md"]))
         acct_bar.pack(fill="x")
-        ttk.Label(acct_bar, text="COMPTE", style="Eyebrow.TLabel").pack(
+        ttk.Label(acct_bar, text=_("ACCOUNT"), style="Eyebrow.TLabel").pack(
             side="left", padx=(0, SP["sm"]), pady=(4, 0))
-        self.account_var = tk.StringVar()
         self.account_menu = ttk.Combobox(acct_bar, textvariable=self.account_var,
                                          state="readonly", width=30)
         self.account_menu.pack(side="left")
-        self.account_menu.bind("<<ComboboxSelected>>", lambda _e: self._on_pick_account())
-        ttk.Button(acct_bar, text="+  Importer", style="Ghost.TButton",
-                   command=self._open_import).pack(side="left", padx=(SP["sm"], SP["xs"]))
-        self.btn_remove = ttk.Button(acct_bar, text="Retirer", style="Ghost.TButton",
+        self.account_menu.bind("<<ComboboxSelected>>", lambda _e: self._on_pick_account(
+            self.account_menu.current()))
+        self.btn_import = ttk.Button(acct_bar, text=_("+  Import"), style="Ghost.TButton",
+                                     command=self._open_import)
+        self.btn_import.pack(side="left", padx=(SP["sm"], SP["xs"]))
+        self.btn_remove = ttk.Button(acct_bar, text=_("Remove"), style="Ghost.TButton",
                                      command=self._remove_account)
         self.btn_remove.pack(side="left", padx=SP["xs"])
-        self.btn_purge = ttk.Button(acct_bar, text="Effacer sauvegardes",
+        self.btn_purge = ttk.Button(acct_bar, text=_("Erase backups"),
                                     style="Ghost.TButton", command=self._purge_local)
         self.btn_purge.pack(side="left", padx=SP["xs"])
-        self.btn_scan = ttk.Button(acct_bar, text="⟳  Lire le compte",
+        self.btn_scan = ttk.Button(acct_bar, text=_("⟳  Read the account"),
                                    style="Accent.TButton", command=self._scan)
         self.btn_scan.pack(side="right")
 
-        _hr(self)
+        _hr(root)
 
         # -- Barre de tri/selection : filtres + tout cocher + compteur --------
-        filt = ttk.Frame(self, padding=(SP["xl"], SP["md"], SP["xl"], SP["md"]))
+        filt = ttk.Frame(root, padding=(SP["xl"], SP["md"], SP["xl"], SP["md"]))
         filt.pack(fill="x")
-        ttk.Label(filt, text="AFFICHER", style="Eyebrow.TLabel").pack(
+        ttk.Label(filt, text=_("SHOW"), style="Eyebrow.TLabel").pack(
             side="left", padx=(0, SP["sm"]))
         self.cat_vars: dict[str, tk.BooleanVar] = {}
-        for kind, label in CATEGORIES:
+        for kind, _label in CATEGORIES:
             v = tk.BooleanVar(value=True)
             self.cat_vars[kind] = v
-            ttk.Checkbutton(filt, text=label, variable=v,
+            ttk.Checkbutton(filt, text=_(LABELS[kind]), variable=v,
                             command=self._repopulate).pack(side="left", padx=(0, SP["md"]))
         self.count_lbl = ttk.Label(filt, text="", style="Count.TLabel")
         self.count_lbl.pack(side="right")
-        ttk.Button(filt, text="Tout decocher", style="Ghost.TButton",
+        ttk.Button(filt, text=_("Untick all"), style="Ghost.TButton",
                    command=self._check_none).pack(side="right", padx=(SP["sm"], SP["lg"]))
-        ttk.Button(filt, text="Tout cocher (vue)", style="Ghost.TButton",
+        ttk.Button(filt, text=_("Tick all (view)"), style="Ghost.TButton",
                    command=self._check_all).pack(side="right", padx=SP["xs"])
 
         # -- Recap par categorie : reconnaissance d'un coup d'oeil ------------
-        brk = ttk.Frame(self, padding=(SP["xl"], 0, SP["xl"], SP["sm"]))
+        brk = ttk.Frame(root, padding=(SP["xl"], 0, SP["xl"], SP["sm"]))
         brk.pack(fill="x")
         self.breakdown = ttk.Label(brk, text="", style="Muted.TLabel")
         self.breakdown.pack(side="left")
 
         # -- Table : surface enfoncee, bordure hairline, etat vide ------------
-        mid = ttk.Frame(self, padding=(SP["xl"], 0, SP["xl"], 0))
+        mid = ttk.Frame(root, padding=(SP["xl"], 0, SP["xl"], 0))
         mid.pack(fill="both", expand=True)
         border = tk.Frame(mid, bg=C["line"])            # fausse bordure 1px
         border.pack(fill="both", expand=True)
@@ -254,8 +302,8 @@ class App(tk.Tk):
         self.tree = ttk.Treeview(holder, columns=cols, show="headings",
                                  selectmode="browse")
         for c, txt, w, anchor, stretch in (
-                ("check", "", 40, "center", False), ("kind", "TYPE", 96, "w", False),
-                ("date", "DATE", 150, "w", False), ("text", "CONTENU", 560, "w", True),
+                ("check", "", 40, "center", False), ("kind", _("TYPE"), 96, "w", False),
+                ("date", _("DATE"), 150, "w", False), ("text", _("CONTENT"), 560, "w", True),
                 ("likes", "♥", 58, "e", False)):  # metrique, distinct du type "Like"
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor=anchor, stretch=stretch)
@@ -282,28 +330,27 @@ class App(tk.Tk):
         self.empty_sub.pack()
 
         # -- Pied : progression + statut a gauche, actions a droite -----------
-        _hr(self)
-        foot = ttk.Frame(self, padding=(SP["xl"], SP["md"], SP["xl"], SP["md"]))
+        _hr(root)
+        foot = ttk.Frame(root, padding=(SP["xl"], SP["md"], SP["xl"], SP["md"]))
         foot.pack(fill="x")
         self.progress = ttk.Progressbar(foot, mode="determinate")
         self.progress.pack(fill="x", side="top", pady=(0, SP["md"]))
         row = ttk.Frame(foot)
         row.pack(fill="x")
-        self.status = ttk.Label(row, text="Importe un compte pour commencer.",
-                                style="Sub.TLabel")
+        self.status = ttk.Label(row, textvariable=self.status_var, style="Sub.TLabel")
         self.status.pack(side="left")
-        self.btn_delete = ttk.Button(row, text="Supprimer la selection",
+        self.btn_delete = ttk.Button(row, text=_("Erase the selection"),
                                      style="Danger.TButton", command=self._delete,
                                      state="disabled")
         self.btn_delete.pack(side="right")
-        self.btn_cancel = ttk.Button(row, text="Arreter", style="Ghost.TButton",
+        self.btn_cancel = ttk.Button(row, text=_("Stop"), style="Ghost.TButton",
                                      command=self._cancel, state="disabled")
         self.btn_cancel.pack(side="right", padx=(0, SP["sm"]))
 
         # -- Journal d'activite : panneau discret, pas un terminal brut -------
-        logwrap = ttk.Frame(self, padding=(SP["xl"], 0, SP["xl"], SP["lg"]))
+        logwrap = ttk.Frame(root, padding=(SP["xl"], 0, SP["xl"], SP["lg"]))
         logwrap.pack(fill="x")
-        ttk.Label(logwrap, text="ACTIVITE", style="Eyebrow.TLabel").pack(
+        ttk.Label(logwrap, text=_("ACTIVITY"), style="Eyebrow.TLabel").pack(
             anchor="w", pady=(0, SP["xs"]))
         self.logbox = scrolledtext.ScrolledText(
             logwrap, height=6, bg=C["sunken"], fg=C["text2"],
@@ -330,53 +377,74 @@ class App(tk.Tk):
 
     def _busy(self, on: bool):
         state = "disabled" if on else "normal"
-        for b in (self.btn_scan, self.btn_delete, self.btn_remove, self.btn_purge):
+        for b in (self.btn_import, self.btn_scan, self.btn_delete, self.btn_remove, self.btn_purge):
             b.configure(state=state)
         self.account_menu.configure(state="disabled" if on else "readonly")
         self.btn_cancel.configure(state="normal" if on else "disabled")
         if not on:
             self._sync_delete_button()
+        self.simple.sync()
+
+    def _bars(self, **kw):
+        for bar in (self.progress, self.simple.progress):
+            bar.configure(**kw)
 
     # ------------------------------------------------------------ comptes
 
     def _refresh_accounts(self):
         self.accounts = acct.load_accounts()
-        labels = ["@%s  (%s)" % (a.get("screen_name") or "?", a["rest_id"])
-                  for a in self.accounts]
-        self.account_menu.configure(values=labels)
+        labels = ["@%s" % (a.get("screen_name") or a["rest_id"]) for a in self.accounts]
+        for menu in (self.account_menu, self.simple.account_menu):
+            menu.configure(values=labels)
         if self.accounts and not self.current:
-            self.account_menu.current(0)
-            self._on_pick_account()
+            self._on_pick_account(0)
         elif not self.accounts:
             self.account_var.set("")
-            self.current = None
+            self.current, self.records, self.dm, self.auto_on = None, [], None, False
             self._repopulate()
+            self.simple.sync()
 
-    def _on_pick_account(self):
-        i = self.account_menu.current()
+    def _on_pick_account(self, i: int):
         if i < 0 or i >= len(self.accounts):
             return
         self.current = self.accounts[i]
-        self.records = []
+        for menu in (self.account_menu, self.simple.account_menu):
+            menu.current(i)
+        self._forget()
+        self.simple.reset()
+        try:
+            self.auto_on = auto.refresh(self.current["rest_id"])
+        except XError as ex:
+            self.auto_on = False
+            self.log(say(str(ex)), "error")
+        self.simple.every = (auto.read(self.current["rest_id"], "auto.json").get("every", "hour")
+                             if self.auto_on else "hour")
+        self.status_var.set(_("Account @%s ready.") % (self.current.get("screen_name") or "?"))
+        self._scan()
+
+    def _forget(self):
+        """Ce qui a ete lu ne vaut plus : rien n'est propose tant qu'on n'a pas relu."""
+        self.records, self.dm, self.scanned = [], None, False
         self.checked.clear()
         self._repopulate()
-        enc = self.current["auth"].get("enc")
-        note = "chiffres (DPAPI)" if enc == "dpapi" else "stockage local"
-        self.status.configure(text="Compte @%s pret. Cookies %s. Clique Lire le compte."
-                               % (self.current.get("screen_name") or "?", note))
+        self.simple.sync()
 
     def _remove_account(self):
-        if not self.current:
+        if not self.current or self.worker:
             return
         if messagebox.askyesno(
-                "Retirer le compte",
-                "Retirer @%s de XWipe ?\n\nCela efface ses cookies stockes sur cette "
-                "machine. Ton compte X n'est pas touche."
-                % (self.current.get("screen_name") or "?")):
+                _("Remove the account"),
+                _("Remove @%s from XWipe?\n\nThis erases its session from this PC and turns "
+                  "off automatic erasing. Your X account is not touched.")
+                % (self.current.get("screen_name") or "?"), default="no", parent=self):
+            try:
+                auto.disable(self.current["rest_id"])
+            except XError as ex:  # sans sa session, la tache s'arretera d'elle-meme
+                messagebox.showerror(APP_TITLE, say(str(ex)), parent=self)
             acct.remove_account(self.current["rest_id"])
             self.current = None
             self._refresh_accounts()
-            self.status.configure(text="Compte retire.")
+            self.status_var.set(_("Account removed from XWipe."))
 
     def _purge_local(self):
         """Efface du disque les sauvegardes locales : l'archive garde le texte
@@ -384,40 +452,56 @@ class App(tk.Tk):
         if not self.current or self.worker:
             return
         if not messagebox.askyesno(
-                "Effacer les sauvegardes locales",
-                "Effacer les sauvegardes locales de @%s ?\n\n"
-                "XWipe ecrase puis supprime les archives qu'il a ecrites sur cette "
-                "machine (elles contiennent le texte de ce qui a ete lu). Ton compte "
-                "X n'est pas touche.\n\nNote : sur SSD, l'effacement n'est pas garanti "
-                "au niveau materiel." % (self.current.get("screen_name") or "?"),
+                _("Erase local backups"),
+                _("Erase the local backups of @%s?\n\nXWipe overwrites, then deletes the "
+                  "copies it kept on this PC (they hold the text of what was read). Your X "
+                  "account is not touched.\n\nOn an SSD, this is not guaranteed at hardware "
+                  "level.") % (self.current.get("screen_name") or "?"),
                 icon="warning", default="no"):
             return
         rest_id = self.current["rest_id"]
-        self._busy(True)
-        self.status.configure(text="Effacement des sauvegardes locales...")
+        self.status_var.set(_("Erasing local backups..."))
 
         def job(_w):
             n = Store(acct.data_dir(), rest_id).shred_archives()
-            self.q.put(("log", ("%d sauvegarde(s) locale(s) effacee(s)" % n,
-                                "ok" if n else "info")))
-            self.q.put(("status", "Sauvegardes locales effacees (%d)." % n))
+            text = _("Local backups erased: %d.") % n
+            self.q.put(("log", (text, "ok" if n else "info")))
+            self.q.put(("status", text))
 
         self.worker = Worker(job, self.q)
+        self._busy(True)
         self.worker.start()
 
     # ------------------------------------------------------------ import
+
+    def sign_in(self):
+        """Connexion dans une fenetre de navigateur a part, sans cookie a copier."""
+        if self.worker:
+            return
+        self.status_var.set(_("Sign in to X in the window that just opened. Waiting..."))
+        self._bars(mode="indeterminate")
+        self.simple.progress.start(12)
+
+        def job(w):
+            auth, ct0 = login.sign_in(w.cancelled)
+            self.q.put(("status", _("Checking the session with X...")))
+            who = XClient(auth, ct0).viewer()
+            entry = acct.upsert_account(who["rest_id"], who["screen_name"], who["name"],
+                                        auth, ct0)
+            self.q.put(("signed_in", entry))
+
+        self.worker = Worker(job, self.q)
+        self._busy(True)
+        self.worker.start()
 
     def _open_import(self):
         ImportDialog(self, on_done=self._after_import)
 
     def _after_import(self, entry: dict):
+        self.current = entry
         self._refresh_accounts()
-        for i, a in enumerate(self.accounts):
-            if a["rest_id"] == entry["rest_id"]:
-                self.account_menu.current(i)
-                self._on_pick_account()
-                break
-        self.log("Compte @%s importe." % (entry.get("screen_name") or "?"), "ok")
+        self.log(_("Account @%s added.") % (entry.get("screen_name") or "?"), "ok")
+        self._on_pick_account([a["rest_id"] for a in self.accounts].index(entry["rest_id"]))
 
     # ------------------------------------------------------------ tableau
 
@@ -425,36 +509,29 @@ class App(tk.Tk):
         if show:
             if filtered:
                 self.empty_glyph.configure(text="☷")
-                self.empty_title.configure(text="Rien pour ce filtre")
+                self.empty_title.configure(text=_("Nothing for this filter"))
                 self.empty_sub.configure(
-                    text="Coche un type dans AFFICHER pour voir plus d'elements.")
+                    text=_("Tick a type next to SHOW to see more."))
             elif self.current:
                 self.empty_glyph.configure(text="⟳")
-                self.empty_title.configure(text="Compte pret a lire")
+                self.empty_title.configure(text=_("Account ready to be read"))
                 self.empty_sub.configure(
-                    text="Clique Lire le compte pour charger tweets, reponses, retweets et likes.")
+                    text=_("Click Read the account to load tweets, replies, retweets and "
+                           "likes."))
             else:
                 self.empty_glyph.configure(text=CHECK_OFF)
-                self.empty_title.configure(text="Aucun compte")
+                self.empty_title.configure(text=_("No account"))
                 self.empty_sub.configure(
-                    text="Clique Importer et colle tes cookies pour commencer.")
+                    text=_("Go back and sign in to X to start."))
             self.empty.place(relx=0.5, rely=0.5, anchor="center")
         else:
             self.empty.place_forget()
 
-    KINDS = {"tweet": "Tweet", "reply": "Reponse", "retweet": "Retweet",
+    KINDS = {"tweet": "Tweet", "reply": "Reply", "retweet": "Retweet",
              "like": "Like"}
 
     def _update_breakdown(self):
-        if not self.records:
-            self.breakdown.configure(text="")
-            return
-        c = {"tweet": 0, "reply": 0, "retweet": 0, "like": 0}
-        for r in self.records:
-            c[r["kind"]] = c.get(r["kind"], 0) + 1
-        self.breakdown.configure(
-            text="%d tweets   ·   %d reponses   ·   %d retweets   ·   %d likes"
-            % (c["tweet"], c["reply"], c["retweet"], c["like"]))
+        self.breakdown.configure(text=_by_kind(self.records, "   ·   "))
 
     def _repopulate(self):
         # Insertion par lots : un compte peut avoir des milliers de likes, tout
@@ -484,7 +561,7 @@ class App(tk.Tk):
             iid = self.tree.insert(
                 "", "end", tags=("on" if on else "off",),
                 values=(CHECK_ON if on else CHECK_OFF,
-                        self.KINDS.get(rec["kind"], rec["kind"]),
+                        _(self.KINDS[rec["kind"]]),
                         (rec.get("created_at") or "")[:16], text,
                         rec.get("likes") or 0))
             self.row_by_iid[iid] = rec
@@ -498,8 +575,8 @@ class App(tk.Tk):
     def _update_counts(self, shown: int, partial: bool = False):
         total = len(self.records)
         self.count_lbl.configure(
-            text="%d affiches / %d  |  %d selectionnes%s"
-            % (shown, total, len(self.checked), "  ..." if partial else ""))
+            text=_("%s shown / %s  |  %s selected")
+            % (num(shown), num(total), num(len(self.checked))) + ("  ..." if partial else ""))
         if not partial:
             self._show_empty(shown == 0, filtered=(total > 0 and shown == 0))
         self._sync_delete_button()
@@ -507,7 +584,7 @@ class App(tk.Tk):
     def _sync_delete_button(self):
         n = len(self.checked)
         self.btn_delete.configure(
-            text=("Supprimer la selection (%d)" % n) if n else "Supprimer la selection",
+            text=_("Erase the selection (%s)") % num(n) if n else _("Erase the selection"),
             state="normal" if (n and self.worker is None) else "disabled")
 
     def _set_row(self, iid: str, rec: dict, on: bool):
@@ -570,56 +647,87 @@ class App(tk.Tk):
             should_stop=lambda: self.worker is not None and self.worker.cancelled())
         return engine, client
 
-    def _scan(self):
+    def _messages_client(self) -> auto.Client:
+        client = auto.Client(*acct.credentials_of(self.current),
+                             log=lambda m, l="info": self.q.put(("log", (m, l))))
+        client.set_stop_check(self.worker.cancelled)
+        return client
+
+    def _scan(self, only_messages: bool = False):
         if not self.current or self.worker:
             return
-        self._busy(True)
-        self.progress.configure(mode="indeterminate")
+        messages, rest_id = self.simple.vars["dm"].get(), self.current["rest_id"]
+        self._bars(mode="indeterminate")
+        self.simple.progress.start(12)
         self.progress.start(12)
-        self.status.configure(text="Lecture du compte...")
+        self.status_var.set(_("Reading the account..."))
 
-        def job(_w):
-            engine, _ = self._make_engine()
-            records = engine.scan()
-            self.q.put(("records", records))
+        def job(w):
+            if not only_messages:
+                engine, client = self._make_engine()
+                records = engine.scan()
+                self.q.put(("records", (records, not client.incomplete and not w.cancelled())))
+            if messages:
+                self.q.put(("status", _("Reading private messages...")))
+                try:
+                    inv = auto.wipe_dms.inventory(self._messages_client(), rest_id)
+                except AuthError:
+                    raise
+                except XError as ex:
+                    raise XError(_("Private messages could not be read: %s") % say(str(ex))) from ex
+                self.q.put(("messages", inv))
 
         self.worker = Worker(job, self.q)
+        self._busy(True)
         self.worker.start()
 
     def _delete(self):
-        if not self.current or self.worker or not self.checked:
+        self._erase([r for r in self.records if r["id"] in self.checked])
+
+    def _erase(self, sel: list[dict], dm: dict | None = None):
+        """Supprime exactement ce qui a ete montre et compte, apres confirmation."""
+        talks = len(dm["reach"]) if dm else 0
+        if not self.current or self.worker or not (sel or talks):
             return
-        sel = [r for r in self.records if r["id"] in self.checked]
-        by = {"tweet": 0, "reply": 0, "retweet": 0, "like": 0}
-        for r in sel:
-            by[r["kind"]] = by.get(r["kind"], 0) + 1
+        what = _by_kind(sel, "\n") if sel else ""
+        if talks:
+            what += "%s%s\n%s" % ("\n" if what else "", count(
+                talks, _("private conversation"), _("private conversations")),
+                _("Erased for you only: the other person keeps their copy."))
         if not messagebox.askyesno(
-                "Confirmer la suppression",
-                "Supprimer %d element(s) sur @%s ?\n\n"
-                "  %d tweet(s), %d reponse(s), %d retweet(s), %d like(s)\n\n"
-                "Tweets et reponses sont supprimes, retweets et likes sont retires. "
-                "X ne permet aucun retour en arriere ; une sauvegarde locale a ete "
-                "ecrite lors de la lecture." % (
-                    len(sel), self.current.get("screen_name") or "?",
-                    by["tweet"], by["reply"], by["retweet"], by["like"]),
-                icon="warning", default="no"):
+                _("Erase for good?"),
+                _("Erase %s from @%s?\n\n%s\n\nThis is permanent on X: nobody can bring them "
+                  "back. A copy of what is erased stays on this PC.") % (
+                    count(len(sel) + talks, _("item"), _("items")),
+                    self.current.get("screen_name") or "?", what),
+                icon="warning", default="no", parent=self):
             return
-        self._busy(True)
-        self.progress.configure(mode="determinate", value=0)
-        self.status.configure(text="Suppression...")
+        rest_id = self.current["rest_id"]
+        self.checked = {r["id"] for r in sel}
+        self._erasing = True
+        self._bars(mode="determinate", value=0)
+        self.status_var.set(_("Erasing..."))
 
         def job(_w):
-            engine, _ = self._make_engine()
-            res = engine.delete_selection(sel)
-            self.q.put(("result", (res,)))
+            with auto.only_one(rest_id):
+                engine, _client = self._make_engine()
+                res, out = engine.delete_selection(sel), None
+                if talks and not self.worker.cancelled():
+                    self.q.put(("status", _("Erasing private messages...")))
+                    try:
+                        out = auto.wipe_messages(self._messages_client(), rest_id, dm)
+                    except XError as ex:  # ne pas perdre le resultat des publications
+                        out = {"error": str(ex), "unverified": talks}
+            self.q.put(("result", (res, out)))
 
         self.worker = Worker(job, self.q)
+        self._busy(True)
         self.worker.start()
 
     def _cancel(self):
         if self.worker:
             self.worker.cancel()
-            self.status.configure(text="Arret demande...")
+            self.status_var.set(_("Stopping..."))
 
     # ------------------------------------------------------------ pump
 
@@ -628,65 +736,104 @@ class App(tk.Tk):
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
-                    self.log(*payload)
+                    self.log(say(payload[0]), *payload[1:])
                 elif kind == "status":
-                    self.status.configure(text=payload)
+                    self.status_var.set(payload)
                 elif kind == "progress":
                     self._on_progress(*payload)
                 elif kind == "records":
-                    self.records = payload
+                    self.records, complete = payload
+                    self.scanned = True
                     self.checked.clear()
                     self._repopulate()
+                    self.status_var.set(
+                        _("%s found.") % count(len(self.records), _("item"), _("items"))
+                        if complete else _("Count may be too low: X did not answer to the end. "
+                                           "Count again."))
+                elif kind == "messages":
+                    self.dm = payload
+                    self.status_var.set(_("%s found.") % count(
+                        len(payload["reach"]), _("private conversation"),
+                        _("private conversations")))
+                elif kind == "signed_in":
+                    self._then = lambda entry=payload: self._after_import(entry)
                 elif kind == "result":
                     self._on_result(*payload)
                 elif kind == "auth":
-                    self.log(payload, "error")
-                    messagebox.showerror(
-                        "Session expiree",
-                        payload + "\n\nRe-importe le compte avec des cookies frais.")
+                    self.log(say(payload), "error")
+                    self._on_error(_("X ended your session. Sign in again to go on."))
+                    if messagebox.askokcancel(
+                            _("Session expired"),
+                            _("X ended your session. Sign in again to go on."), parent=self):
+                        self._then = self.sign_in
                 elif kind == "error":
-                    self.log(payload, "error")
-                    self.status.configure(text=payload)
+                    self.log(say(payload), "error")
+                    self._on_error(say(payload))
                 elif kind == "done":
                     self._on_worker_done()
         except queue.Empty:
             pass
         self.after(80, self._pump)
 
+    def _on_error(self, text: str):
+        if self._erasing:  # une partie a pu partir : ce qui etait compte ne vaut plus
+            self._forget()
+        self.status_var.set(text)
+
     def _on_progress(self, phase, cur, tot, extra):
         if phase == "scan":
-            self.status.configure(text="Lecture... %d elements  %s" % (cur, extra))
-        elif phase == "delete":
-            if tot:
-                self.progress.configure(maximum=tot, value=cur)
-            self.status.configure(text="Suppression %d / %d  %s" % (cur, tot, extra))
-        elif phase == "verify":
-            if tot:
-                self.progress.configure(maximum=tot, value=cur)
-            self.status.configure(text="Verification %d / %d" % (cur, tot))
+            self.status_var.set(_("Reading... %s found") % num(cur))
+        elif tot:
+            self._bars(maximum=tot, value=cur)
+            self.status_var.set((_("Erasing %s of %s") if phase == "delete" else
+                                 _("Checking on X %s of %s")) % (num(cur), num(tot)))
 
-    def _on_result(self, res):
-        word = "Incomplet" if self.checked - res.removed else "Termine"
+    def _on_result(self, res, dm=None):
+        dm = dm or {}
+        pending = len(self.checked - res.removed)
+        left = pending + dm.get("failed", 0) + dm.get("unverified", 0)
+        word = _("Incomplete") if left or dm.get("error") else _("Done")
         self.records = [r for r in self.records if r["id"] not in res.removed]
         self.checked.clear()
+        if dm:
+            self.dm = None  # a relire : X a deux vues des messages
         self._repopulate()
-        msg = res.summary()
-        self.log("%s : %s" % (word, msg), "ok" if word == "Termine" else "warn")
-        self.status.configure(text="%s : %s" % (word, msg))
-        if res.errors:
-            messagebox.showwarning(
-                "Termine avec des restes",
-                "%s\n\nPremiers soucis :\n%s" % (msg, "\n".join(res.errors[:6])))
+        msg = ", ".join(text % num(n) for n, text in (
+            (res.deleted, _("%s erased")), (res.skipped, _("%s already gone")),
+            (res.failed, _("%s failed")), (res.unverified, _("%s not confirmed by X")),
+            (pending - res.failed - res.unverified, _("%s not processed")),
+            (dm.get("failed", 0), _("%s private conversations still there")),
+            (dm.get("unverified", 0), _("%s private conversations not confirmed by X")))
+            if n > 0)
+        if dm.get("deleted"):
+            msg += (", " if msg else "") + _("%s erased on your side") % count(
+                dm["deleted"], _("private conversation"), _("private conversations"))
+        text = _("%s: %s") % (word, msg or _("%s erased") % 0)
+        self.log(text, "warn" if left or dm.get("error") else "ok")
+        self.status_var.set(text)
+        errors = [": ".join(say(part) for part in e.split(" : ", 1)) for e in res.errors[:6]]
+        if dm.get("error"):
+            errors.append(say(dm["error"]))
+        if errors:
+            messagebox.showwarning(_("Some items are left"),
+                                   _("%s\n\nFirst problems:\n%s") % (msg, "\n".join(errors)),
+                                   parent=self)
 
     def _on_worker_done(self):
-        self.worker = None
+        self.worker, self._erasing = None, False
         self.progress.stop()
-        self.progress.configure(mode="determinate", value=0)
+        self.simple.progress.stop()
+        self._bars(mode="determinate", value=0)
         self._busy(False)
+        then, self._then = self._then, None
+        if then:
+            then()
 
     def _on_close(self):
         if self.worker:
             self.worker.cancel()
+            self.withdraw()
+            self.worker.join(15)  # le temps de refermer la fenetre de connexion
         self.destroy()
 
 
@@ -697,7 +844,7 @@ class ImportDialog(tk.Toplevel):
         super().__init__(master)
         self.master_app = master
         self.on_done = on_done
-        self.title("Importer un compte")
+        self.title(_("Import an account"))
         self.configure(bg=C["page"])
         self.geometry("580x560")
         self.minsize(520, 500)
@@ -710,27 +857,26 @@ class ImportDialog(tk.Toplevel):
 
     def _build(self):
         pad = {"padx": SP["xl"]}
-        ttk.Label(self, text="Importer un compte", style="Title.TLabel").pack(
+        ttk.Label(self, text=_("Import an account"), style="Title.TLabel").pack(
             anchor="w", pady=(SP["xl"], SP["xs"]), **pad)
-        ttk.Label(self, text="Le plus simple, avec l'extension EditThisCookie",
+        ttk.Label(self, text=_("The backup way, with the EditThisCookie extension"),
                   style="Sub.TLabel").pack(anchor="w", **pad)
         steps = tk.Frame(self, bg=C["page"])
         steps.pack(anchor="w", fill="x", pady=(SP["sm"], SP["md"]), **pad)
         for n, t in enumerate((
-                "va sur x.com en etant connecte a ton compte,",
-                "clique l'icone EditThisCookie, puis Exporter,",
-                "colle tout ici en brut. XWipe trouve auth_token et ct0."), 1):
+                _("go to x.com, signed in to your account,"),
+                _("click the EditThisCookie icon, then Export,"),
+                _("paste everything here. XWipe finds auth_token and ct0.")), 1):
             line = tk.Frame(steps, bg=C["page"])
             line.pack(anchor="w", fill="x", pady=1)
             tk.Label(line, text=str(n), bg=C["accent"], fg=C["on"], width=2,
                      font=(FF_SEMI, 9)).pack(side="left", padx=(0, SP["sm"]))
             tk.Label(line, text=t, bg=C["page"], fg=C["text2"],
                      font=(FF, 10), anchor="w").pack(side="left")
-        ttk.Label(self, style="Muted.TLabel", justify="left", wraplength=520, text=(
-            "Marchent aussi : l'en-tete Cookie copie depuis les outils F12, ou les "
-            "deux valeurs auth_token et ct0 l'une sous l'autre. Rien n'est envoye "
-            "ailleurs : XWipe parle a x.com directement et garde les cookies "
-            "chiffres sur cette machine.")).pack(anchor="w", **pad)
+        ttk.Label(self, style="Muted.TLabel", justify="left", wraplength=520, text=_(
+            "Also accepted: the Cookie header copied from the F12 tools, or the two values "
+            "auth_token and ct0 one under the other. Nothing is sent elsewhere: XWipe talks to "
+            "x.com directly and keeps the cookies encrypted on this PC.")).pack(anchor="w", **pad)
 
         wrap = tk.Frame(self, bg=C["line"])
         wrap.pack(fill="both", expand=True, pady=SP["md"], **pad)
@@ -745,10 +891,10 @@ class ImportDialog(tk.Toplevel):
 
         row = ttk.Frame(self)
         row.pack(fill="x", pady=SP["lg"], **pad)
-        self.btn_ok = ttk.Button(row, text="Verifier et importer",
+        self.btn_ok = ttk.Button(row, text=_("Check and import"),
                                  style="Accent.TButton", command=self._import)
         self.btn_ok.pack(side="right")
-        ttk.Button(row, text="Annuler", style="Ghost.TButton",
+        ttk.Button(row, text=_("Cancel"), style="Ghost.TButton",
                    command=self.destroy).pack(side="right", padx=(0, SP["sm"]))
 
     def _import(self):
@@ -756,9 +902,9 @@ class ImportDialog(tk.Toplevel):
         try:
             auth, ct0 = acct.parse_credentials(raw)
         except acct.ImportError_ as ex:
-            self.msg.configure(text=str(ex), foreground=C["danger"])
+            self.msg.configure(text=say(str(ex)), foreground=C["danger"])
             return
-        self.msg.configure(text="Verification de la session cote X...",
+        self.msg.configure(text=_("Checking the session with X..."),
                            foreground=C["muted"])
         self.btn_ok.configure(state="disabled")
 
@@ -782,7 +928,7 @@ class ImportDialog(tk.Toplevel):
                     self.destroy()
                     return
                 elif kind in ("auth", "error"):
-                    self.msg.configure(text=payload, foreground=C["danger"])
+                    self.msg.configure(text=say(payload), foreground=C["danger"])
                     self.btn_ok.configure(state="normal")
                 elif kind == "done":
                     self.worker = None
@@ -793,6 +939,8 @@ class ImportDialog(tk.Toplevel):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--auto":  # la tache planifiee, sans fenetre
+        sys.exit(auto.run(sys.argv[2]))
     App().mainloop()
 
 
