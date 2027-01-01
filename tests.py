@@ -1072,6 +1072,13 @@ def test_auto_messages():
     _run_auto(raw, cfg, last=dict(out, not_before=0))
     check("control: after that hour it reads again", len(asked) > 0)
 
+    x.old["42-102"], x.chats["42:102"] = 1, [_event(41, "message")]
+    no_posts = lambda client, url, **k: (200, {}, "") if url.endswith(".js") or url.endswith(
+        "x.com/") else x.raw(client, url, **k)
+    out, code, *_rest = _run_auto(no_posts, {"every": "hour", "kinds": ["tweet", "dm"]})
+    check("posts unreadable -> messages still erased, run not called a success",
+          out["conversations"] == 1 and code == 1)
+
     t = _mixed()
     both = lambda client, url, **k: (x.raw(client, url, **k) if "/dm/" in url or "XChat" in url
                                      or "PageQuery" in url or "PageRequest" in url
@@ -1087,18 +1094,19 @@ def test_only_one():
     print("window and task at the same time")
     if sys.platform != "win32":
         return
-    with tempfile.TemporaryDirectory() as d:
+
+    def free():
+        try:
+            with auto.only_one("42"):
+                return True
+        except XError:
+            return False
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         os.environ["XWIPE_HOME"] = d
         try:
             with auto.only_one("42"):
-                try:
-                    with auto.only_one("42"):
-                        second = True
-                except XError:
-                    second = False
-            check("second one refused", second is False)
-            with auto.only_one("42"):
-                check("control: free again afterwards", True)
+                check("second one refused", not free())
+            check("control: free again afterwards", free())
         finally:
             del os.environ["XWIPE_HOME"]
 
@@ -1128,7 +1136,7 @@ def test_result_with_messages():
     print("result: posts and messages together")
     for dm, word in (({"deleted": 2, "failed": 0, "unverified": 0}, "Done"),
                      ({"deleted": 1, "failed": 1, "unverified": 0}, "Incomplete"),
-                     ({"error": "no answer", "unverified": 2}, "Incomplete")):
+                     ({"error": "no answer"}, "Incomplete")):
         said, boxes = [], []
 
         class Ui:
