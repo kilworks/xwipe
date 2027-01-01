@@ -164,9 +164,9 @@ def press(*names):
 
 def front(title):
     hwnd = window(title)
-    user32.keybd_event(0x12, 0, 0, 0)  # Alt: Windows only lets an active process change focus
+    user32.keybd_event(0xE8, 0, 0, 0)  # unassigned key: only active processes may change focus
+    user32.keybd_event(0xE8, 0, 2, 0)
     user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-    user32.keybd_event(0x12, 0, 2, 0)
     time.sleep(0.5)
 
 
@@ -234,6 +234,9 @@ def main():
     ImageGrab.grab().save(os.path.join(SHOTS, "2-sign-in-window.png"))
     accounts = os.path.join(DATA, "accounts.json")
     check("signed in without any cookie to copy", until("account", lambda: os.path.exists(accounts)))
+    if failures:
+        ImageGrab.grab().save(os.path.join(SHOTS, "failed.png"))
+        return 1
     idle(0)
     check("the page is not told it is automated", seen["webdriver"] == "false")
     check("sign-in profile deleted", until("profile", lambda: not os.path.exists(

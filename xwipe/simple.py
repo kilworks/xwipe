@@ -118,12 +118,11 @@ class Simple(ttk.Frame):
         foot = ttk.Frame(self)
         foot.pack(side="bottom", fill="x")
         self.progress = ttk.Progressbar(foot, mode="determinate")
-        self.progress.pack(fill="x", pady=(0, 8))
         self.btn_stop = ttk.Button(foot, text=_("Stop"), style="Ghost.TButton",
                                    command=self.app._cancel)
-        self.btn_stop.pack(side="right", anchor="n")
-        ttk.Label(foot, textvariable=self.app.status_var, style="Sub.TLabel",
-                  wraplength=WRAP - 90, justify="left").pack(side="left", fill="x")
+        self.status = ttk.Label(foot, textvariable=self.app.status_var, style="Sub.TLabel",
+                                wraplength=WRAP - 90, justify="left")
+        self.status.pack(side="left", fill="x")
 
     # ------------------------------------------------------------------ state
 
@@ -153,7 +152,12 @@ class Simple(ttk.Frame):
         for w in (self.btn_sign_in, self.btn_paste, self.btn_sign_out, self.btn_add,
                   self.btn_count, self.btn_detail, self.auto_box, *self.boxes):
             w.configure(state=free)
-        self.btn_stop.configure(state="normal" if busy else "disabled")
+        if busy:
+            self.progress.pack(fill="x", pady=(0, 8), before=self.status)
+            self.btn_stop.pack(side="right", anchor="n", before=self.status)
+        else:
+            self.progress.pack_forget()
+            self.btn_stop.pack_forget()
         self.account_menu.configure(state="disabled" if busy else "readonly")
         if not app.current:
             return
