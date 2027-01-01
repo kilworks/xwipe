@@ -72,11 +72,9 @@ def seal(text: str) -> dict:
     """Chiffre un secret pour l'utilisateur Windows courant."""
     raw = text.encode("utf-8")
     if dpapi_available():
-        try:
-            return {"enc": "dpapi",
-                    "data": base64.b64encode(_dpapi("CryptProtectData", raw)).decode()}
-        except OSError:
-            pass  # on retombe en clair plutot que de perdre le compte
+        # Un refus de Windows remonte : jamais de repli en clair, l'appli promet l'inverse.
+        return {"enc": "dpapi",
+                "data": base64.b64encode(_dpapi("CryptProtectData", raw)).decode()}
     return {"enc": "plain", "data": base64.b64encode(raw).decode()}
 
 
@@ -218,7 +216,8 @@ def load_accounts() -> list[dict]:
 def save_accounts(accounts: list[dict]) -> None:
     p = _store_path()
     tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # prive avant d'ecrire
+    with open(fd, "w", encoding="utf-8") as f:
         json.dump({"version": 1, "accounts": accounts}, f, ensure_ascii=False, indent=2)
     _restrict(tmp)
     os.replace(tmp, p)

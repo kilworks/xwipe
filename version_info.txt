@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -11,16 +11,16 @@ VSVersionInfo(
   ),
   kids=[
     StringFileInfo([
-      StringTable("040c04b0", [
+      StringTable("040904b0", [
         StringStruct("CompanyName", "XWipe"),
-        StringStruct("FileDescription", "XWipe - supprime tes tweets, reponses, retweets et likes"),
-        StringStruct("FileVersion", "1.0.0"),
+        StringStruct("FileDescription", "XWipe - erase your own posts from X"),
+        StringStruct("FileVersion", "1.1.0"),
         StringStruct("InternalName", "XWipe"),
         StringStruct("OriginalFilename", "XWipe.exe"),
         StringStruct("ProductName", "XWipe"),
-        StringStruct("ProductVersion", "1.0.0"),
+        StringStruct("ProductVersion", "1.1.0"),
       ])
     ]),
-    VarFileInfo([VarStruct("Translation", [1036, 1200])])
+    VarFileInfo([VarStruct("Translation", [1033, 1200])])
   ]
 )

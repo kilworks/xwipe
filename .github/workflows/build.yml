@@ -1,0 +1,59 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-build.txt
+      - run: python tests.py
+      - run: python -m PyInstaller xwipe.spec --noconfirm --clean
+      - name: SHA-256
+        shell: bash
+        run: |
+          cd dist && sha256sum XWipe.exe | tee XWipe.exe.sha256
+          echo "\`$(cat XWipe.exe.sha256)\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: XWipe
+          path: dist/XWipe.exe*
+          if-no-files-found: error
+
+  clean-windows:
+    needs: exe
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: XWipe
+          path: dist
+      - run: pip install pillow
+      - name: Check the fingerprint
+        shell: bash
+        run: cd dist && sha256sum -c XWipe.exe.sha256
+      - name: Larger screen
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - run: python e2e_windows.py dist/XWipe.exe captures
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: captures
+          path: captures

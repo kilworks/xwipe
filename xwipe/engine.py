@@ -283,6 +283,8 @@ class Engine:
                     unsure.append(rec)
                 elif alive:
                     still.append(rec)
+            except AuthError:
+                raise
             except XError:
                 still.append(rec)
         for rec in still:

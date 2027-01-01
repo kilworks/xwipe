@@ -78,6 +78,7 @@ class XClient:
         self._bundle_hash = FALLBACK_BUNDLE_HASH
         self._ops: dict[str, tuple[str, dict]] = {}
         self._stop = None  # callable -> bool, pour annuler une boucle longue
+        self._renewed = False  # bundle relu apres un 404
         self.incomplete: set[str] = set()  # timelines non lues jusqu'au bout
 
     # ------------------------------------------------------------------ HTTP
@@ -113,9 +114,11 @@ class XClient:
         try:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return r.status, dict(r.headers), r.read().decode("utf-8", "replace")
+                    return (r.status, {k.lower(): v for k, v in r.headers.items()},
+                            r.read().decode("utf-8", "replace"))
             except urllib.error.HTTPError as ex:
-                return ex.code, dict(ex.headers), ex.read().decode("utf-8", "replace")
+                return (ex.code, {k.lower(): v for k, v in ex.headers.items()},
+                        ex.read().decode("utf-8", "replace"))
         except (OSError, http.client.HTTPException) as ex:
             # Un delai ou une coupure pendant la reponse n'est pas un URLError.
             raise XError("reseau indisponible: %s" % (getattr(ex, "reason", None)
@@ -128,7 +131,7 @@ class XClient:
         if reset:
             try:
                 delta = float(reset) - time.time()
-                if 0 < delta < 900:
+                if delta < 960:  # fenetre de 15 min, horloges un peu decalees comprises
                     wait = delta + 2
             except ValueError:
                 pass
@@ -155,7 +158,7 @@ class XClient:
         """
         if self._bundle:
             return self._bundle
-        js = self._fetch_bundle(self._bundle_hash)
+        js = self._fetch_bundle(self._bundle_hash) if self._bundle_hash else None
         if not js:
             self._log("bundle connu perime, recherche du hash courant", "warn")
             for attempt in range(4):
@@ -175,6 +178,22 @@ class XClient:
             )
         self._bundle = js
         return js
+
+    def _renew_bundle(self) -> bool:
+        """Apres un 404 : le CDN sert encore l'ancien bundle, mais ses queryId sont morts.
+        Relit le hash courant sur la homepage, une seule fois par session."""
+        if self._renewed:
+            return False
+        self._renewed = True
+        old = self._bundle, self._bundle_hash
+        self._bundle, self._bundle_hash = None, ""
+        try:
+            self.bundle()
+        except XError:
+            self._bundle, self._bundle_hash = old
+            return False
+        self._ops = {}
+        return True
 
     def op(self, name: str) -> tuple[str, dict]:
         """(queryId, features) d'une operation GraphQL, lus dans le bundle.
@@ -209,12 +228,15 @@ class XClient:
                 raise XError("annule")
             st, hd, txt = self._raw(url)
             if st == 429:
-                self._sleep_for_rate_limit(hd, attempt)
+                if attempt < tries:
+                    self._sleep_for_rate_limit(hd, attempt)
                 continue
             if st in (401, 403):
                 raise AuthError(
                     "session refusee par X (HTTP %d). Les cookies ont expire "
                     "ou proviennent de deux sessions differentes." % st)
+            if st == 404 and self._renew_bundle():
+                return self.gql_get(name, variables, tries=tries)
             if st == 404:
                 raise XError("operation %s introuvable cote X (404)" % name)
             if st != 200:
@@ -241,11 +263,14 @@ class XClient:
                 raise XError("annule")
             st, hd, txt = self._raw(url, data=body, method="POST")
             if st == 429:
-                self._sleep_for_rate_limit(hd, attempt)
+                if attempt < tries:
+                    self._sleep_for_rate_limit(hd, attempt)
                 continue
             if st in (401, 403):
                 raise AuthError(
                     "session refusee par X (HTTP %d) pendant une suppression." % st)
+            if st == 404 and self._renew_bundle():
+                return self.gql_post(name, variables, tries=tries)
             if st != 200:
                 return {"_http": st, "_body": txt[:200]}
             try:
@@ -318,6 +343,7 @@ class XClient:
             "id": rid,
             "kind": "retweet" if is_rt else ("reply" if is_reply else "tweet"),
             "source_id": source_id,
+            "is_reply": is_reply,
             "created_at": lg.get("created_at"),
             "text": text,
             "reply_to": lg.get("in_reply_to_screen_name"),
@@ -416,6 +442,7 @@ class XClient:
         cursor, page, barren = None, 0, 0
         while True:
             if self._should_stop():
+                self.incomplete.add(label)
                 break
             page += 1
             variables = dict(base_vars)
@@ -473,16 +500,13 @@ class XClient:
         owned = {"userId": owner_id, "count": 100, "includePromotedContent": False,
                  "withCommunity": True, "withVoice": True, "withV2Timeline": True}
         for op_name, label in TIMELINES:
-            if self._should_stop():
-                break
             self._paginate(op_name, owned, owner_id, seen, label,
                            max_pages=max_pages, page_delay=page_delay, progress=progress)
-        if not self._should_stop():
-            likes = {"userId": owner_id, "count": 100, "includePromotedContent": False,
-                     "withClientEventToken": False, "withVoice": True,
-                     "withV2Timeline": True}
-            self._paginate("Likes", likes, owner_id, seen, "like", like_mode=True,
-                           max_pages=max_pages, page_delay=page_delay, progress=progress)
+        likes = {"userId": owner_id, "count": 100, "includePromotedContent": False,
+                 "withClientEventToken": False, "withVoice": True,
+                 "withV2Timeline": True}
+        self._paginate("Likes", likes, owner_id, seen, "like", like_mode=True,
+                       max_pages=max_pages, page_delay=page_delay, progress=progress)
         out = list(seen.values())
         # "RT @" sans tweet source : retweet mal decrit par la liste, ou tweet tape
         # a la main. Seule la relecture par l'id tranche.
@@ -498,7 +522,8 @@ class XClient:
                 self.incomplete.add("tweets")
                 continue
             if rec["source_id"] == "":
-                rec["kind"], rec["source_id"] = "tweet", None
+                rec["kind"] = "reply" if rec["is_reply"] else "tweet"
+                rec["source_id"] = None
             time.sleep(min(0.35, page_delay))
         out.sort(key=lambda r: int(r["id"]), reverse=True)
         return out
@@ -535,7 +560,9 @@ class XClient:
             raise
         except XError:
             return None
-        res = ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
+        if "tweetResult" not in (data.get("data") or {}):
+            return None  # reponse tronquee : elle ne dit rien du tweet
+        res = (data["data"]["tweetResult"] or {}).get("result") or {}
         # Rien de lisible a cote d'une erreur : indetermine, pas "disparu".
         return None if data.get("errors") and not res else res
 
@@ -583,5 +610,7 @@ class XClient:
         res = self._tweet_result(tweet_id)
         if res is None:
             return None
+        if not res or res.get("__typename") == "TweetTombstone":
+            return False  # plus de tweet, plus de like
         res = self._unwrap(res) or res
-        return bool((res.get("legacy") or {}).get("favorited"))
+        return (res.get("legacy") or {}).get("favorited")
