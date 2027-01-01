@@ -27,8 +27,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from xwipe import account as acct  # noqa: E402
 from xwipe.engine import Engine, Result  # noqa: E402
-from xwipe.api import TIMELINES, XClient, XError  # noqa: E402
-from xwipe import app, auto, i18n, login, simple  # noqa: E402
+from xwipe.api import TIMELINES, AuthError, XClient, XError  # noqa: E402
+from xwipe import api, app, auto, i18n, login, simple  # noqa: E402
 from xwipe.app import App  # noqa: E402  (importer ne cree aucune fenetre)
 import wipe_all  # noqa: E402
 import wipe_dms  # noqa: E402
@@ -1036,15 +1036,20 @@ def test_auto_messages():
 
     def raw(client, url, **k):
         asked.append(url)
+        if url.endswith(".js"):
+            return 200, {}, 'queryId:"q",operationName:"Viewer"'
+        if "/Viewer?" in url:
+            return 200, {}, json.dumps({"data": {"viewer": {"user_results": {"result": {
+                "rest_id": ME}}}}})
         return x.raw(client, url, **k)
     cfg = {"every": "10min", "kinds": ["dm"]}
-    out, code, *_rest = _run_auto(raw, cfg)
+    out, code, *_rest = _run_auto(raw, cfg, viewer=None)
     check("the three conversations it can erase are gone",
           code == 0 and out["conversations"] == 3 and len(x.posts) == 3)
     check("the group is never left", "900" not in x.posts and "900" in x.old)
     busy = len(asked)
     asked.clear()
-    _run_auto(raw, cfg)
+    _run_auto(raw, cfg, viewer=None)
     print("        measured: %d requests to erase 3 conversations, %d when nothing is new"
           % (busy, len(asked)))
     check("a pass with nothing new stays under 10 requests", 0 < len(asked) < 10)
@@ -1155,6 +1160,287 @@ def test_result_with_messages():
               and bool(boxes) == ("error" in dm))
 
 
+# ------------------------------------------ second look at the engine, 2027-01-01
+
+def _client():
+    c = XClient(AUTH, CT0)
+    c._bundle = _bundle()
+    return c
+
+
+def test_reply_starting_with_rt():
+    print("a reply that starts with 'RT @'")
+    x = FakeTimelines({"1": {"full_text": "RT @bob: indeed", "in_reply_to_status_id_str": "9",
+                             "in_reply_to_screen_name": "alice"},
+                       "2": {"full_text": "RT @bob: typed by hand"}},
+                      {"UserTweets": [["1", "2"]]})
+    c = _client()
+    c._raw = lambda url, **k: x.raw(url, **k)
+    kinds = {r["id"]: r["kind"] for r in c.scan("111", page_delay=0)}
+    check("it stays a reply, so unticked replies are left alone", kinds.get("1") == "reply")
+    check("control: without a reply it is a tweet", kinds.get("2") == "tweet")
+
+
+def test_untick_all_means_all():
+    print("detailed screen: untick all")
+
+    class Ui:
+        worker = None
+        records = [{"id": "1", "kind": "tweet"}, {"id": "2", "kind": "like"}]
+        _pending, checked = records[:1], {"1", "2"}
+        tree = type("T", (), {"get_children": lambda self: []})()
+        _update_counts = lambda self, n: None
+        _bulk_check = App._bulk_check
+    ui = Ui()
+    App._check_none(ui)
+    check("rows hidden by the filter are unticked too", ui.checked == set())
+    App._check_all(ui)
+    check("control: tick all only takes what is shown", ui.checked == {"1"})
+    ui.worker = object()
+    App._check_none(ui)
+    check("selection locked while erasing", ui.checked == {"1"})
+
+
+def test_unreadable_is_not_gone():
+    print("unreadable tweet: neither gone nor unliked")
+    c = _client()
+    answer = lambda d: setattr(c, "gql_get", lambda *a, **k: {"data": d})
+    answer({})
+    check("answer without a tweet field -> unknown", c.exists("5") is None)
+    answer({"tweetResult": {"result": {"__typename": "TweetUnavailable"}}})
+    check("unavailable tweet -> like unknown", c.still_liked("5") is None)
+    answer({"tweetResult": {}})
+    check("control: empty field -> deleted", c.exists("5") is False and c.still_liked("5") is False)
+    answer({"tweetResult": {"result": {"__typename": "Tweet", "legacy": {"favorited": False}}}})
+    check("control: read and not liked -> removed", c.still_liked("5") is False)
+
+
+def test_session_lost_while_checking():
+    print("session lost during the second try")
+
+    class C(MiniClient):
+        calls = 0
+
+        def delete_tweet(self, tid):
+            self.calls += 1
+            if self.calls > 2:
+                raise AuthError("expired")
+            return True
+
+        def exists(self, tid):
+            return True
+    c = C()
+    try:
+        Engine(c, "42", MiniStore()).delete_selection(
+            [{"id": i, "kind": "tweet"} for i in "12"], delay=0)
+        raised = False
+    except AuthError:
+        raised = True
+    check("reported as an expired session, no further request", raised and c.calls == 3)
+
+
+def test_session_never_in_clear():
+    print("session at rest")
+    if sys.platform == "win32":
+        old = acct._dpapi
+
+        def broken(*_a):
+            raise OSError("no DPAPI")
+        acct._dpapi = broken
+        try:
+            acct.seal("secret")
+            kept = True
+        except OSError:
+            kept = False
+        finally:
+            acct._dpapi = old
+        check("encryption refused by Windows -> nothing written in clear", not kept)
+        return
+    modes, dump, mask = [], json.dump, os.umask(0o022)
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["XWIPE_HOME"] = d
+        acct.json.dump = lambda data, f, **k: (modes.append(os.fstat(f.fileno()).st_mode & 0o777),
+                                               dump(data, f, **k))
+        try:
+            acct.save_accounts([])
+        finally:
+            acct.json.dump = dump
+            os.umask(mask)
+            del os.environ["XWIPE_HOME"]
+    check("file private before the first byte is written", modes == [0o600])
+
+
+def test_rate_limit_edges():
+    print("rate limit: edges")
+    clock, naps = [1000.0], []
+    old = api.time
+
+    class Time:
+        time = staticmethod(lambda: clock[0])
+
+        @staticmethod
+        def sleep(s):
+            clock[0] += s
+    api.time = Time
+    try:
+        def wait(headers):
+            start = clock[0]
+            _client()._sleep_for_rate_limit(headers, 3)
+            return clock[0] - start
+        check("reset 905 s away is respected", wait(
+            {"x-rate-limit-reset": str(clock[0] + 905)}) >= 905)
+        check("reset already past -> short pause", wait(
+            {"x-rate-limit-reset": str(clock[0] - 1)}) <= 10)
+        check("control: no header -> growing pause", wait({}) >= 180)
+        c = _client()
+        c._raw = lambda url, **k: (429, {}, "")
+        c._sleep_for_rate_limit = lambda h, n: naps.append(n)
+        for call in (c.gql_get, c.gql_post):
+            naps.clear()
+            try:
+                call("Likes", {}, tries=3)
+            except XError:
+                pass
+            check("no pause after the last try", naps == [1, 2])
+    finally:
+        api.time = old
+    boom = urllib.error.HTTPError("u", 429, "m", email.message_from_string(
+        "X-Rate-Limit-Reset: 5\n\n"), io.BytesIO(b""))
+    opener = urllib.request.urlopen
+
+    def refuse(*_a, **_k):
+        raise boom
+    urllib.request.urlopen = refuse
+    try:
+        headers = _client()._raw("https://x.com/")[1]
+    finally:
+        urllib.request.urlopen = opener
+    check("header found whatever its case", headers.get("x-rate-limit-reset") == "5")
+
+
+def test_result_trusts_the_engine():
+    print("result: failures count even with an empty selection")
+
+    class Ui:
+        records, checked = [{"id": "1"}], set()
+        status_var = type("S", (), {"set": lambda self, text: said.append(text)})()
+        _repopulate = lambda self: None
+        log = lambda self, msg, level: None
+    said, res = [], Result()
+    res.failed = 1
+    App._on_result(Ui(), res)
+    check("one failure -> Incomplete", said[0].startswith("Incomplete"))
+
+
+def test_cancelled_import_keeps_nothing():
+    print("paste dialog: cancel")
+    for cancelled in (True, False):
+        nop = lambda *a, **k: None
+        widget = type("W", (), {"get": lambda self, *a: "%s\n%s" % (AUTH, CT0), "configure": nop})()
+
+        class Now:
+            def __init__(self, fn, q):
+                self.fn = fn
+
+            def cancelled(self):
+                return cancelled
+
+            def start(self):
+                self.fn(self)
+        ui = type("D", (), {"text": widget, "msg": widget, "btn_ok": widget,
+                            "q": type("Q", (), {"put": nop})()})()
+        saved = app.Worker, XClient.viewer
+        app.Worker = Now
+        XClient.viewer = lambda self: {"rest_id": "7", "screen_name": "s", "name": "S"}
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["XWIPE_HOME"] = d
+            try:
+                app.ImportDialog._import(ui)
+                kept = len(acct.load_accounts())
+            finally:
+                app.Worker, XClient.viewer = saved
+                del os.environ["XWIPE_HOME"]
+        check("cancelled -> no account kept" if cancelled else "control: not cancelled -> kept",
+              kept == (0 if cancelled else 1))
+
+
+def test_old_bundle_still_served():
+    print("X changed its ids, the old bundle is still served")
+    for fixable in (True, False):
+        asked = []
+
+        def raw(url, **_k):
+            asked.append(url)
+            if url == "https://x.com/":
+                return 200, {}, "main.beef.js" if fixable else ""
+            if url.endswith("beef.js"):
+                return 200, {}, _bundle().replace('"q"', '"new"')
+            if url.endswith(".js"):
+                return 200, {}, _bundle()
+            return (200, {}, '{"data":{"ok":1}}') if "/new/" in url else (404, {}, "")
+        c = XClient(AUTH, CT0)
+        c._raw = raw
+        nap, api.time.sleep = api.time.sleep, lambda s: None
+        try:
+            try:
+                got = c.gql_get("Likes", {})
+            except XError:
+                got = None
+            sent = c.gql_post("DeleteTweet", {})
+        finally:
+            api.time.sleep = nap
+        if fixable:
+            check("404 -> current ids read, request sent again", got == {"data": {"ok": 1}}
+                  and sent == {"data": {"ok": 1}})
+        else:
+            check("control: still 404 -> clear failure, home page not hammered",
+                  got is None and sent.get("_http") == 404 and asked.count("https://x.com/") == 4)
+
+
+def test_dm_stuck_cursor():
+    print("private messages: stuck cursor, endless rate limit")
+    calls = []
+    page = {"items": [], "c": {"__typename": "More", "cursor_id": "STUCK"}}
+    nap, wipe_dms.time.sleep = wipe_dms.time.sleep, lambda s: None
+    try:
+        try:
+            list(wipe_dms.xchat_pages(None, page, lambda c: calls.append(c) or page,
+                                      "c", "items", "End"))
+            raised = False
+        except XError:
+            raised = True
+        check("same cursor twice -> stops with an error", raised and len(calls) == 1)
+    finally:
+        wipe_dms.time.sleep = nap
+    x = FakeX()
+    x.broken["delete.json"] = (429, {}, "")
+    tries = []
+    old, XClient._sleep_for_rate_limit = XClient._sleep_for_rate_limit, \
+        lambda self, h, n: tries.append(n)
+    try:
+        out, code, *_rest = _run_dms(x, "--go")
+    finally:
+        XClient._sleep_for_rate_limit = old
+    check("X keeps refusing -> gives up after one conversation",
+          code == 1 and out["failed"] == 3 and len(tries) <= 5)
+
+
+def test_stop_while_reading():
+    print("stop while reading")
+    x = FakeTimelines({"1": {}, "2": {}}, {"UserTweets": [["1"], ["2"]]})
+    for stop in (True, False):
+        c, asked = _client(), []
+
+        def raw(url, **k):
+            asked.append(url)
+            return x.raw(url, **k)
+        c._raw = raw
+        c.set_stop_check(lambda: stop and bool(asked))
+        c.scan("111", page_delay=0)
+        check("stopped -> said incomplete" if stop else "control: read to the end -> complete",
+              bool(c.incomplete) == stop and (not stop or {"tweets", "like"} <= c.incomplete))
+
+
 def main():
     for fn in (test_import_formats, test_seal, test_store_roundtrip,
                test_partition_method, test_shred_archives, test_result_summary,
@@ -1169,7 +1455,18 @@ def main():
                test_dm_no_archive_no_deletion, test_dm_wrong_session, test_dm_every,
                test_session_from_cookies, test_sign_in_wait, test_languages, test_task_xml,
                test_auto_erases_only_ticked, test_auto_session_expired, test_auto_messages,
-               test_only_one, test_simple_selection, test_result_with_messages):
+               test_only_one, test_simple_selection, test_result_with_messages,
+               test_reply_starting_with_rt,
+               test_untick_all_means_all,
+               test_unreadable_is_not_gone,
+               test_session_lost_while_checking,
+               test_session_never_in_clear,
+               test_rate_limit_edges,
+               test_result_trusts_the_engine,
+               test_cancelled_import_keeps_nothing,
+               test_old_bundle_still_served,
+               test_dm_stuck_cursor,
+               test_stop_while_reading):
         fn()
     print("\n%d passe(s), %d echec(s)" % (PASS, FAIL))
     return 1 if FAIL else 0

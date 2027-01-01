@@ -223,7 +223,8 @@ The result is `dist/XWipe.exe`. GitHub Actions does the same on every pull reque
 
 ## Tests
 
-- `python tests.py` runs the offline suite (137 checks on Windows). No network.
+- `python tests.py` runs the offline suite (164 checks on Windows, 163 on Linux). No network.
+  It needs the packages of `requirements-build.txt` too.
 - `e2e_windows.py` runs in GitHub Actions only. It drives the built exe with the keyboard, on
   a fresh Windows, against a fake x.com: sign-in, erase, scheduled task, expired session.
 - `ACCOUNT_ENV=<path to .env> python it_readonly.py` runs a live, read-only

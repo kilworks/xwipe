@@ -73,7 +73,8 @@ def send(client, url, what, **kw):
     for attempt in range(1, 6):
         status, headers, text = client._raw(url, **kw)
         if status == 429:
-            client._sleep_for_rate_limit(headers, attempt)
+            if attempt < 5:
+                client._sleep_for_rate_limit(headers, attempt)
             continue
         if status in (401, 403):
             raise AuthError("%s: session refused by X (HTTP %d)" % (what, status))
@@ -203,6 +204,7 @@ def legacy_inbox(client):
 
 def xchat_pages(client, page, following, cursor_key, items_key, end):
     """Every item of a paged XChat list. Stops only on X's own end marker."""
+    seen = set()
     for _ in range(MAX_PAGES):
         if not isinstance(page.get(items_key), list):
             raise XError("XChat list: unreadable response")
@@ -210,8 +212,9 @@ def xchat_pages(client, page, following, cursor_key, items_key, end):
         cursor = page.get(cursor_key) or {}
         if cursor.get("__typename") == end:
             return
-        if not cursor.get("cursor_id"):
+        if not cursor.get("cursor_id") or cursor["cursor_id"] in seen:
             break
+        seen.add(cursor["cursor_id"])
         time.sleep(DELAY)
         page = following({k: v for k, v in cursor.items() if k != "__typename" and v is not None})
     raise XError("XChat list cut before its end")
@@ -346,9 +349,11 @@ def wipe(client, me, store, inv, out):
         except AuthError:
             raise
         except XError:
-            status = 0
+            status = 0  # no network, or still rate limited: the next ones would wait as long
         if status not in (200, 204):
             refused["HTTP %d" % status] = refused.get("HTTP %d" % status, 0) + 1
+        if status == 0:
+            break
         time.sleep(DELAY)
     if refused:
         out["refused"] = refused

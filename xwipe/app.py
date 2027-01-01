@@ -524,6 +524,8 @@ class App(tk.Tk):
             auth, ct0 = login.sign_in(w.cancelled)
             self.q.put(("status", _("Checking the session with X...")))
             who = XClient(auth, ct0).viewer()
+            if w.cancelled():
+                return
             entry = acct.upsert_account(who["rest_id"], who["screen_name"], who["name"],
                                         auth, ct0)
             self.q.put(("signed_in", entry))
@@ -634,7 +636,7 @@ class App(tk.Tk):
         self.tree.item(iid, tags=("on" if on else "off",))
 
     def _on_tree_click(self, event):
-        if self.tree.identify_region(event.x, event.y) != "cell":
+        if self.worker or self.tree.identify_region(event.x, event.y) != "cell":
             return
         iid = self.tree.identify_row(event.y)
         rec = self.row_by_iid.get(iid)
@@ -646,7 +648,7 @@ class App(tk.Tk):
     def _toggle_focus_row(self, _event=None):
         iid = self.tree.focus()
         rec = self.row_by_iid.get(iid)
-        if not rec:
+        if not rec or self.worker:
             return "break"
         self._set_row(iid, rec, rec["id"] not in self.checked)
         self._update_counts(len(self.tree.get_children()))
@@ -655,6 +657,8 @@ class App(tk.Tk):
     def _bulk_check(self, on: bool):
         # Agit sur toute la vue filtree (_pending), pas seulement les lignes deja
         # inserees : les lignes restantes liront `checked` a leur insertion.
+        if self.worker:
+            return
         for rec in self._pending:
             if on:
                 self.checked.add(rec["id"])
@@ -669,6 +673,9 @@ class App(tk.Tk):
         self._bulk_check(True)
 
     def _check_none(self):
+        # Les lignes masquees par un filtre aussi : ce qu'on ne voit plus ne part pas.
+        if not self.worker:
+            self.checked.clear()
         self._bulk_check(False)
 
     # ------------------------------------------------------------ actions
@@ -801,6 +808,7 @@ class App(tk.Tk):
                     self.log(say(payload), "error")
                     self._on_error(_("X ended your session. Sign in again to go on."))
                     self.expired = True
+                    self._forget()
                     self.show_simple()
                 elif kind == "error":
                     self.log(say(payload), "error")
@@ -826,7 +834,7 @@ class App(tk.Tk):
 
     def _on_result(self, res, dm=None):
         dm = dm or {}
-        pending = len(self.checked - res.removed)
+        pending = max(len(self.checked - res.removed), res.failed + res.unverified)
         left = pending + dm.get("failed", 0) + dm.get("unverified", 0)
         word = _("Incomplete") if left or dm.get("error") else _("Done")
         self.records = [r for r in self.records if r["id"] not in res.removed]
@@ -933,6 +941,11 @@ class ImportDialog(tk.Toplevel):
         ttk.Button(row, text=_("Cancel"), style="Ghost.TButton",
                    command=self.destroy).pack(side="right", padx=(0, SP["sm"]))
 
+    def destroy(self):
+        if self.worker:
+            self.worker.cancel()
+        super().destroy()
+
     def _import(self):
         raw = self.text.get("1.0", "end")
         try:
@@ -944,9 +957,11 @@ class ImportDialog(tk.Toplevel):
                            foreground=C["muted"])
         self.btn_ok.configure(state="disabled")
 
-        def job(_w):
+        def job(w):
             client = XClient(auth, ct0)
             who = client.viewer()
+            if w.cancelled():
+                return
             entry = acct.upsert_account(who["rest_id"], who["screen_name"],
                                         who["name"], auth, ct0)
             self.q.put(("ok", (entry, who)))
