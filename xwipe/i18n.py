@@ -234,7 +234,6 @@ FR = {
     "%s private conversations not confirmed by X": "%s conversations privées non confirmées par X",
     "Some items are left": "Il reste des éléments",
     "%s\n\nFirst problems:\n%s": "%s\n\nPremiers soucis :\n%s",
-    "Session expired": "Session expirée",
     "X ended your session. Sign in again to go on.":
         "X a fermé ta session. Reconnecte-toi pour continuer.",
     "Unexpected error: %s": "Erreur inattendue : %s",

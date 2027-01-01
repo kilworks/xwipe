@@ -111,6 +111,30 @@ def _hr(parent, color=C["line"]):
     return f
 
 
+def _box_image(fill: str, border: str, mark: str | None) -> tk.PhotoImage:
+    """Une case de 18 px, avec une vraie coche : celle du theme clam est une croix, qu'on
+    lit "non". Bord transparent a droite pour decoller le texte."""
+    def mix(a, b, t):
+        pairs = zip((a[1:3], a[3:5], a[5:7]), (b[1:3], b[3:5], b[5:7]))
+        return "#" + "".join("%02x" % round(int(x, 16) * (1 - t) + int(y, 16) * t)
+                             for x, y in pairs)
+
+    def distance(x, y, x1, y1, x2, y2):
+        t = max(0, min(1, ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1))
+                       / ((x2 - x1) ** 2 + (y2 - y1) ** 2)))
+        return ((x - x1 - t * (x2 - x1)) ** 2 + (y - y1 - t * (y2 - y1)) ** 2) ** 0.5
+
+    img = tk.PhotoImage(width=26, height=18)
+    for y in range(18):
+        for x in range(18):
+            color = border if min(x, y, 17 - x, 17 - y) < 1 else fill
+            if mark:
+                d = min(distance(x, y, 4, 9, 7, 12), distance(x, y, 7, 12, 13, 5))
+                color = mix(color, mark, max(0, min(1, 1.6 - d)))
+            img.put(color, (x, y))
+    return img
+
+
 class App(tk.Tk):
     LINE, PAGE = C["line"], C["page"]
 
@@ -127,6 +151,7 @@ class App(tk.Tk):
         self.scanned = False         # `records` vient d'une lecture de ce compte
         self.dm: dict | None = None  # inventaire des messages prives, None = pas lu
         self.auto_on = False
+        self.expired = False         # X a refuse la session de ce compte
         self._erasing = False
         self._then = None            # suite a lancer quand le travail en cours finit
         self.status_var = tk.StringVar(value=_("Ready."))
@@ -157,6 +182,7 @@ class App(tk.Tk):
 
         s.configure(".", background=C["page"], foreground=C["text"],
                     fieldbackground=C["sunken"], bordercolor=C["line"],
+                    lightcolor=C["line2"], darkcolor=C["line2"],
                     focuscolor=C["accentT"], font=(FF, 10))
         s.configure("TFrame", background=C["page"])
         s.configure("TLabel", background=C["page"], foreground=C["text"])
@@ -184,8 +210,8 @@ class App(tk.Tk):
         s.configure("Accent.TButton", padding=(18, 9), font=(FF_SEMI, 10))
         s.configure("Danger.TButton", padding=(16, 9), font=(FF_SEMI, 10))
 
-        s.configure("Big.TCheckbutton", font=(FF, 11), foreground=C["text"],
-                    indicatorsize=16, indicatormargin=(2, 4, 10, 4))
+        s.configure("Big.TCheckbutton", font=(FF, 11), foreground=C["text"], padding=(0, 3))
+        s.configure("Status.TLabel", foreground=C["text"], font=(FF_SEMI, 11))
         s.configure("Number.TLabel", foreground=C["text"], font=(FF_SEMI, 11))
 
         s.configure("TCombobox", fieldbackground=C["sunken"], background=C["ghost"],
@@ -197,8 +223,19 @@ class App(tk.Tk):
 
         s.configure("TCheckbutton", background=C["page"], foreground=C["text2"],
                     focuscolor=C["accentT"])
-        s.map("TCheckbutton", foreground=[("active", C["text"])],
-              indicatorcolor=[("selected", C["accentT"]), ("!selected", C["sunken"])])
+        s.map("TCheckbutton", background=[("disabled", C["page"]), ("active", C["page"])],
+              foreground=[("disabled", C["muted"]), ("active", C["text"])])
+        self._boxes = [_box_image(C["sunken"], C["muted"], None),
+                       _box_image(C["accentT"], C["accentT"], C["page"]),
+                       _box_image(C["off"], C["off"], C["muted"]),
+                       _box_image(C["page"], C["off"], None)]
+        s.element_create("Box.indicator", "image", self._boxes[0],
+                         ("disabled", "selected", self._boxes[2]), ("disabled", self._boxes[3]),
+                         ("selected", self._boxes[1]))
+        s.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Box.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                ("Checkbutton.label", {"sticky": "nswe"})]})]})])
 
         s.configure("Treeview", background=C["sunken"], fieldbackground=C["sunken"],
                     foreground=C["text2"], rowheight=30, borderwidth=0,
@@ -300,7 +337,7 @@ class App(tk.Tk):
 
         cols = ("check", "kind", "date", "text", "likes")
         self.tree = ttk.Treeview(holder, columns=cols, show="headings",
-                                 selectmode="browse")
+                                 selectmode="browse", height=7)
         for c, txt, w, anchor, stretch in (
                 ("check", "", 40, "center", False), ("kind", _("TYPE"), 96, "w", False),
                 ("date", _("DATE"), 150, "w", False), ("text", _("CONTENT"), 560, "w", True),
@@ -410,6 +447,7 @@ class App(tk.Tk):
         self.current = self.accounts[i]
         for menu in (self.account_menu, self.simple.account_menu):
             menu.current(i)
+        self.expired = False
         self._forget()
         self.simple.reset()
         try:
@@ -762,10 +800,8 @@ class App(tk.Tk):
                 elif kind == "auth":
                     self.log(say(payload), "error")
                     self._on_error(_("X ended your session. Sign in again to go on."))
-                    if messagebox.askokcancel(
-                            _("Session expired"),
-                            _("X ended your session. Sign in again to go on."), parent=self):
-                        self._then = self.sign_in
+                    self.expired = True
+                    self.show_simple()
                 elif kind == "error":
                     self.log(say(payload), "error")
                     self._on_error(say(payload))

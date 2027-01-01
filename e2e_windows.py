@@ -251,6 +251,8 @@ def main():
     print("erase, keyboard only")
     n = seen["session"]
     press("tab", "tab", "tab", "tab", "space")
+    time.sleep(0.3)
+    shot("4-working")
     idle(n)
     shot("4-messages-counted")
     press("tab", "enter")
@@ -311,35 +313,49 @@ def main():
     stop(app)
     expired[0] = True
     done, extra = run_task()
-    time.sleep(3)
+    time.sleep(8)
     ImageGrab.grab().save(os.path.join(SHOTS, "9-expired-notification.png"))
     check("expired session -> stopped, task removed",
           done and last_run().get("stopped") is True and not auto.is_on(fake.ME))
     app = start()
-    until("dialog", lambda: window("Session expired"), 30)
-    ImageGrab.grab().save(os.path.join(SHOTS, "10-expired-dialog.png"))
-    press("esc")
-    time.sleep(1)
-    shot("11-expired")
+    time.sleep(3)
+    shot("10-expired")
+    expired[0] = False
+    with open(accounts) as f:
+        before = f.read()
+    n = seen["session"]
+    press(*["tab"] * 5, "enter")  # "Sign in to X" stands where "Count again" was
+
+    def renewed():
+        with open(accounts) as f:
+            return f.read() != before
+    check("signing in again from there works", until("new session", renewed, 60))
+    idle(n)
     stop(app)
 
     print("French, detailed screen, help")
-    expired[0] = False
     n = seen["session"]
     app = start(XWIPE_LANG="fr")
     idle(n)
-    shot("12-french")
+    shot("11-french")
     press(*["tab"] * 9, "enter")
     time.sleep(1)
-    shot("13-french-detail")
+    shot("12-french-detail")
     stop(app)
     n = seen["session"]
     app = start()
     idle(n)
     press(*["tab"] * 10, "enter")
     check("help opens", until("help", lambda: window("Disappearing messages"), 10))
-    shot("14-disappearing-help", "Disappearing messages")
+    shot("13-disappearing-help", "Disappearing messages")
     press("esc")
+    stop(app)
+    n = seen["session"]
+    app = start()
+    idle(n)
+    press(*["tab"] * 9, "enter")
+    time.sleep(1)
+    shot("14-detail")
     stop(app)
 
     check("the exe only ever called X", seen["hosts"] <= set(HOSTS))

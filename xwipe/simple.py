@@ -87,8 +87,7 @@ class Simple(ttk.Frame):
         row.pack(fill="x", pady=(14, 14))
         self.btn_erase = ttk.Button(row, style="Danger.TButton", command=self._erase)
         self.btn_erase.pack(side="left")
-        self.btn_count = ttk.Button(row, text=_("Count again"), style="Ghost.TButton",
-                                    command=self.app._scan)
+        self.btn_count = ttk.Button(row)
         self.btn_count.pack(side="left", padx=8)
 
         tk.Frame(f, height=1, bg=self.app.LINE).pack(fill="x")
@@ -120,7 +119,7 @@ class Simple(ttk.Frame):
         self.progress = ttk.Progressbar(foot, mode="determinate")
         self.btn_stop = ttk.Button(foot, text=_("Stop"), style="Ghost.TButton",
                                    command=self.app._cancel)
-        self.status = ttk.Label(foot, textvariable=self.app.status_var, style="Sub.TLabel",
+        self.status = ttk.Label(foot, textvariable=self.app.status_var, style="Status.TLabel",
                                 wraplength=WRAP - 90, justify="left")
         self.status.pack(side="left", fill="x")
 
@@ -170,9 +169,13 @@ class Simple(ttk.Frame):
         for kind, label in self.counts.items():
             known = app.dm is not None if kind == "dm" else app.scanned
             label.configure(text=num(by[kind]) if known else
-                            (_("not read yet") if kind == "dm" else "..."))
+                            "..." if kind != "dm" and busy else _("not read yet"))
         self.dm_note.configure(text=self._dm_text())
 
+        self.btn_count.configure(**(
+            {"text": _("Sign in to X"), "style": "Accent.TButton", "command": app.sign_in}
+            if app.expired else
+            {"text": _("Count again"), "style": "Ghost.TButton", "command": app._scan}))
         sel, dm = self.selection()
         n = len(sel) + len(dm["reach"] if dm else ())
         self.btn_erase.configure(
@@ -229,7 +232,7 @@ class Simple(ttk.Frame):
 
     def _on_tick(self):
         self.sync()
-        if self.vars["dm"].get() and self.app.dm is None:
+        if self.vars["dm"].get() and self.app.dm is None and not self.app.expired:
             self.app._scan(only_messages=True)  # private messages are read only once asked for
 
     def _erase(self):
